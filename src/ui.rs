@@ -1303,7 +1303,10 @@ fn render_markdown_detail(detail: &str, total_width: u16, out: &mut Vec<Line<'st
                     break;
                 }
                 if !is_table_separator(row_trimmed) {
-                    table_rows.push(parse_table_cells(row_trimmed));
+                    let cells = parse_table_cells(row_trimmed);
+                    if !cells.iter().all(|c| c.is_empty()) {
+                        table_rows.push(cells);
+                    }
                 }
                 idx += 1;
             }
@@ -1427,9 +1430,41 @@ fn parse_table_cells(line: &str) -> Vec<String> {
         t = rest;
     }
     if let Some(rest) = t.strip_suffix('|') {
-        t = rest;
+        if !rest.ends_with('\\') {
+            t = rest;
+        }
     }
-    t.split('|').map(|c| c.trim().to_string()).collect()
+
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut in_code = false;
+    let chars: Vec<char> = t.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() && chars[i + 1] == '|' {
+            cur.push('|');
+            i += 2;
+            continue;
+        }
+        if ch == '`' {
+            in_code = !in_code;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '|' && !in_code {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    cells.push(cur.trim().to_string());
+    cells
 }
 
 fn render_markdown_table(
@@ -1667,6 +1702,22 @@ fn parse_inline_with_base(text: &str, base_style: Style) -> Vec<Span<'static>> {
             }
         }
 
+        // Italic: *...*
+        if chars[i] == '*' && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
+            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '*') {
+                if end > 0 {
+                    if !buf.is_empty() {
+                        spans.push(Span::styled(std::mem::take(&mut buf), base_style));
+                    }
+                    let inner: String = chars[i + 1..i + 1 + end].iter().collect();
+                    let italic_style = base_style.add_modifier(Modifier::ITALIC);
+                    spans.extend(parse_inline_with_base(&inner, italic_style));
+                    i += end + 2;
+                    continue;
+                }
+            }
+        }
+
         buf.push(chars[i]);
         i += 1;
     }
@@ -1714,5 +1765,19 @@ mod tests {
         assert!(rendered.iter().any(|l| l.contains('┌') && l.contains('┬')));
         assert!(rendered.iter().any(|l| l.contains("app.py") && l.contains("HTTP server")));
         assert!(rendered.iter().any(|l| l.contains('└') && l.contains('┴')));
+    }
+
+    #[test]
+    fn table_cells_ignore_pipes_inside_backticks_and_escaped() {
+        let cells = parse_table_cells("| Info | Redundant `|| exit 1` and a\\|b |");
+        assert_eq!(cells, vec!["Info", "Redundant `|| exit 1` and a|b"]);
+    }
+
+    #[test]
+    fn parses_single_asterisk_italic() {
+        let spans = parse_inline_markdown("in image *and* compose");
+        let texts: Vec<&str> = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(texts, vec!["in image ", "and", " compose"]);
+        assert!(spans[1].style.add_modifier.contains(Modifier::ITALIC));
     }
 }
