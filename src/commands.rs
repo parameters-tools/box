@@ -17,6 +17,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Switch LLM model (or list Ollama models)",
     },
     SlashCommand {
+        name: "/setup",
+        usage: "/setup",
+        description: "Configure LLM provider, API key, and model",
+    },
+    SlashCommand {
         name: "/mode",
         usage: "/mode [auto|ask|plan]",
         description: "Switch permission mode (same as Shift+Tab)",

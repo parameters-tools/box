@@ -1,6 +1,7 @@
 mod agent;
 mod app;
 mod commands;
+mod config;
 mod sessions;
 mod tools;
 mod ui;
@@ -115,6 +116,11 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         app.cancel_task();
         app.save_current_session();
         app.should_quit = true;
+        return;
+    }
+
+    if app.setup_wizard.is_some() {
+        handle_setup_key(app, key);
         return;
     }
 
@@ -331,4 +337,87 @@ fn handle_confirm_key(app: &mut App, key: KeyEvent) {
             app.pending_confirm = Some(confirm);
         }
     }
+}
+
+fn handle_setup_key(app: &mut App, key: KeyEvent) {
+    use crate::app::SetupStep;
+    use crate::config::ALL_PRESETS;
+
+    let Some(mut wizard) = app.setup_wizard.take() else {
+        return;
+    };
+
+    if key.code == KeyCode::Esc {
+        return;
+    }
+
+    match wizard.step {
+        SetupStep::PickProvider => match key.code {
+            KeyCode::Up => {
+                wizard.preset_idx = if wizard.preset_idx == 0 {
+                    ALL_PRESETS.len() - 1
+                } else {
+                    wizard.preset_idx - 1
+                };
+            }
+            KeyCode::Down => {
+                wizard.preset_idx = (wizard.preset_idx + 1) % ALL_PRESETS.len();
+            }
+            KeyCode::Enter => {
+                let p = wizard.preset();
+                wizard.model = p.default_model().to_string();
+                wizard.base_url = p.default_base_url().to_string();
+                wizard.step = if p.needs_key() {
+                    SetupStep::EnterKey
+                } else {
+                    SetupStep::EnterModel
+                };
+            }
+            _ => {}
+        },
+        SetupStep::EnterKey => match key.code {
+            KeyCode::Backspace => {
+                wizard.api_key.pop();
+            }
+            KeyCode::Enter => {
+                wizard.step = SetupStep::EnterModel;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                wizard.api_key.push(c);
+            }
+            _ => {}
+        },
+        SetupStep::EnterModel => match key.code {
+            KeyCode::Backspace => {
+                wizard.model.pop();
+            }
+            KeyCode::Enter => {
+                if wizard.preset() == crate::config::ProviderPreset::Custom {
+                    wizard.step = SetupStep::EnterBaseUrl;
+                } else {
+                    app.apply_setup(wizard);
+                    return;
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                wizard.model.push(c);
+            }
+            _ => {}
+        },
+        SetupStep::EnterBaseUrl => match key.code {
+            KeyCode::Backspace => {
+                wizard.base_url.pop();
+            }
+            KeyCode::Enter => {
+                app.apply_setup(wizard);
+                return;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                wizard.base_url.push(c);
+            }
+            _ => {}
+        },
+    }
+
+    app.setup_wizard = Some(wizard);
 }

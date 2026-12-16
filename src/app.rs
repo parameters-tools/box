@@ -6,6 +6,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::{AgentConfig, AgentUpdate, TokenUsage, list_ollama_models, run_agent_task};
 use crate::commands::matching_commands;
+use crate::config::{ALL_PRESETS, ProviderPreset, SavedConfig, save_config};
 use crate::sessions::{SessionData, list_sessions, new_session_id, now_epoch_secs, save_session};
 use crate::tools::{
     WatchSnapshot, check_docker_daemon, execute_tool, fetch_container_logs, probe_container_watch,
@@ -70,7 +71,39 @@ pub struct FeedEntry {
     pub steps: Vec<ToolStep>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupStep {
+    PickProvider,
+    EnterKey,
+    EnterModel,
+    EnterBaseUrl,
+}
+
+#[derive(Debug, Clone)]
+pub struct SetupWizardState {
+    pub step: SetupStep,
+    pub preset_idx: usize,
+    pub api_key: String,
+    pub model: String,
+    pub base_url: String,
+}
+
+impl SetupWizardState {
+    pub fn new() -> Self {
+        Self {
+            step: SetupStep::PickProvider,
+            preset_idx: 0,
+            api_key: String::new(),
+            model: ALL_PRESETS[0].default_model().to_string(),
+            base_url: ALL_PRESETS[0].default_base_url().to_string(),
+        }
+    }
+
+    pub fn preset(&self) -> ProviderPreset {
+        ALL_PRESETS[self.preset_idx.min(ALL_PRESETS.len() - 1)]
+    }
+}
+
 pub struct WatchState {
     pub container: String,
     pub snapshot: Option<WatchSnapshot>,
@@ -130,6 +163,7 @@ pub struct App {
     pub resume_picker: Option<ResumePickerState>,
     pub pending_confirm: Option<ConfirmPrompt>,
     pub show_context_modal: bool,
+    pub setup_wizard: Option<SetupWizardState>,
     pub watch_state: Option<WatchState>,
 
     pub is_busy: bool,
@@ -187,6 +221,7 @@ impl App {
             resume_picker: None,
             pending_confirm: None,
             show_context_modal: false,
+            setup_wizard: None,
             watch_state: None,
             is_busy: false,
             is_streaming_reply: false,
@@ -463,6 +498,9 @@ impl App {
                     );
                 }
             }
+            "/setup" => {
+                self.setup_wizard = Some(SetupWizardState::new());
+            }
             "/mode" => {
                 if arg.is_empty() {
                     self.permission_mode = self.permission_mode.next();
@@ -671,6 +709,38 @@ impl App {
             format!("Resumed conversation: {}", data.title),
             Some(format!("Workspace: {}", self.workspace.display())),
         );
+    }
+
+    pub fn apply_setup(&mut self, wizard: SetupWizardState) {
+        let preset = wizard.preset();
+        let saved = SavedConfig {
+            provider: preset.id().to_string(),
+            base_url: wizard.base_url.trim().to_string(),
+            model: wizard.model.trim().to_string(),
+            api_key: if preset.needs_key() && !wizard.api_key.trim().is_empty() {
+                Some(wizard.api_key.trim().to_string())
+            } else {
+                None
+            },
+        };
+
+        match save_config(&saved) {
+            Ok(path) => {
+                self.agent_config = AgentConfig::from_saved(&saved);
+                self.push_feed(
+                    FeedKind::Success,
+                    format!(
+                        "Configured {} ({})",
+                        preset.display_name(),
+                        self.agent_config.model
+                    ),
+                    Some(format!("Saved to {}", path.display())),
+                );
+            }
+            Err(e) => {
+                self.push_feed(FeedKind::Error, "Failed to save config", Some(e));
+            }
+        }
     }
 
     pub fn stop_watch(&mut self) {

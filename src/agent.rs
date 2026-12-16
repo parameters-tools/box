@@ -11,6 +11,7 @@ pub struct TokenUsage {
 }
 
 use crate::app::PermissionMode;
+use crate::config::{SavedConfig, load_saved_config};
 use crate::tools::{WatchSnapshot, execute_tool, tool_definitions};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +40,25 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
+    pub fn from_saved(saved: &SavedConfig) -> Self {
+        let provider = match saved.provider.as_str() {
+            "sarvam-ai" => LlmProvider::SarvamAi,
+            "ollama" => LlmProvider::Ollama,
+            _ => LlmProvider::OpenAiCompat,
+        };
+        Self {
+            provider,
+            model: saved.model.clone(),
+            base_url: saved.base_url.clone(),
+            api_key: saved.api_key.clone(),
+        }
+    }
+
     pub fn detect() -> Self {
+        if let Some(saved) = load_saved_config() {
+            return Self::from_saved(&saved);
+        }
+
         if let Ok(key) = std::env::var("SARVAM_API_KEY") {
             if !key.trim().is_empty() {
                 let raw_base = std::env::var("SARVAM_BASE_URL")

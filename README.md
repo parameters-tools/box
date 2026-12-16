@@ -42,29 +42,39 @@
 
 ## Installation & Quick Start
 
+### One-Line Install (Linux)
+
+Downloads the latest prebuilt release binary (or builds from source if needed) and installs to `~/.local/bin/box`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/parameters-tools/box/main/install.sh | bash
+```
+
+### Build from Source
+
 ```bash
 git clone https://github.com/parameters-tools/box.git
 cd box
-cargo build --release
+./install.sh
 ```
 
 Run BOX pointing to any project directory (or the current directory if omitted):
 
 ```bash
-./target/release/box /path/to/your-project
-```
-
-Optional global install to `~/.cargo/bin/box`:
-
-```bash
-cargo install --path . --force
+box /path/to/your-project
 ```
 
 ---
 
 ## LLM Backend Configuration
 
-BOX auto-detects the active provider in the following order:
+### Easiest: Interactive `/setup`
+
+Inside BOX, run **`/setup`** to pick a provider preset (**Sarvam AI**, **OpenAI**, **Groq**, **OpenRouter**, **Ollama**, or **Custom**), enter your API key, and save it to `~/.config/box/config.json` (`0600` permissions).
+
+### Or via Environment Variables
+
+BOX auto-detects saved config first, then falls back to environment variables:
 
 | Priority | Provider | Environment Variables | Defaults |
 | :--- | :--- | :--- | :--- |
@@ -82,6 +92,7 @@ BOX auto-detects the active provider in the following order:
 | :--- | :--- |
 | `/dir <path>` | Switch target workspace directory (supports `~/...`) |
 | `/model [name]` | Show active model & list Ollama models, or switch model |
+| `/setup` | Interactive wizard to configure provider, API key, and model |
 | `/mode [auto\|ask\|plan]` | Cycle or set permission mode |
 | `/inspect` | Run `inspect_repo` directly on the active workspace |
 | `/watch <container>` | Continuously monitor a container (2s polling + crash auto-alert) |

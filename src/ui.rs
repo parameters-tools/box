@@ -64,12 +64,14 @@ pub fn render(f: &mut Frame, app: &App) {
         && app.resume_picker.is_none()
         && app.pending_confirm.is_none()
         && !app.show_context_modal
+        && app.setup_wizard.is_none()
     {
         render_autocomplete(f, chunks[4], &ac_matches, app.autocomplete_idx);
     } else if let Some((_, files)) = at_matches {
         if app.resume_picker.is_none()
             && app.pending_confirm.is_none()
             && !app.show_context_modal
+            && app.setup_wizard.is_none()
         {
             render_at_autocomplete(f, chunks[4], &files, app.autocomplete_idx);
         }
@@ -85,6 +87,10 @@ pub fn render(f: &mut Frame, app: &App) {
 
     if app.show_context_modal {
         render_context_modal(f, area, app);
+    }
+
+    if let Some(wizard) = &app.setup_wizard {
+        render_setup_modal(f, area, wizard);
     }
 }
 
@@ -445,6 +451,7 @@ fn render_input_bar(f: &mut Frame, area: Rect, app: &App) {
         if app.resume_picker.is_none()
             && app.pending_confirm.is_none()
             && !app.show_context_modal
+            && app.setup_wizard.is_none()
         {
             f.set_cursor_position((inner.x + 3, inner.y));
         }
@@ -481,10 +488,187 @@ fn render_input_bar(f: &mut Frame, area: Rect, app: &App) {
     if app.resume_picker.is_none()
         && app.pending_confirm.is_none()
         && !app.show_context_modal
+        && app.setup_wizard.is_none()
         && cy < inner.y + inner.height
         && cx < inner.x + inner.width
     {
         f.set_cursor_position((cx, cy));
+    }
+}
+
+fn render_setup_modal(f: &mut Frame, area: Rect, wizard: &crate::app::SetupWizardState) {
+    use crate::app::SetupStep;
+    use crate::config::ALL_PRESETS;
+
+    let width = area.width.min(68).max(42);
+    let height = 14u16;
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let modal = Rect::new(x, y, width, height);
+
+    f.render_widget(Clear, modal);
+    let block = Block::default()
+        .title(Span::styled(
+            " BOX API Setup (/setup • Esc to cancel) ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .style(Style::default().bg(BG_PANEL));
+
+    let inner = block.inner(modal);
+    f.render_widget(block, modal);
+
+    match wizard.step {
+        SetupStep::PickProvider => {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(2),
+                    Constraint::Min(4),
+                    Constraint::Length(1),
+                ])
+                .split(inner);
+
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    " Select LLM Provider:",
+                    Style::default()
+                        .fg(TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                chunks[0],
+            );
+
+            let items: Vec<ListItem> = ALL_PRESETS
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let is_sel = i == wizard.preset_idx;
+                    let bg = if is_sel { BG_HIGHLIGHT } else { BG_PANEL };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            if is_sel { " ❯ " } else { "   " },
+                            Style::default().fg(ACCENT).bg(bg),
+                        ),
+                        Span::styled(
+                            format!("{:<26}", p.display_name()),
+                            Style::default()
+                                .fg(if is_sel { ACCENT } else { TEXT_PRIMARY })
+                                .bg(bg)
+                                .add_modifier(if is_sel {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                        Span::styled(
+                            p.default_model(),
+                            Style::default().fg(TEXT_MUTED).bg(bg),
+                        ),
+                    ]))
+                    .style(Style::default().bg(bg))
+                })
+                .collect();
+
+            f.render_widget(List::new(items), chunks[1]);
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    " Up/Down select  •  Enter continue  •  Esc cancel",
+                    Style::default().fg(TEXT_MUTED),
+                ))),
+                chunks[2],
+            );
+        }
+        SetupStep::EnterKey => {
+            let masked = if wizard.api_key.is_empty() {
+                "paste your API key...".to_string()
+            } else {
+                "*".repeat(wizard.api_key.chars().count().min(36))
+            };
+            let lines = vec![
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("  Provider: ", Style::default().fg(TEXT_MUTED)),
+                    Span::styled(
+                        wizard.preset().display_name(),
+                        Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Enter API Key (stored in ~/.config/box/config.json with 0600 perms):",
+                    Style::default().fg(TEXT_PRIMARY),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("  ❯ ", Style::default().fg(ACCENT)),
+                    Span::styled(
+                        masked,
+                        Style::default().fg(if wizard.api_key.is_empty() {
+                            TEXT_MUTED
+                        } else {
+                            TEXT_PRIMARY
+                        }),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Enter next  •  Backspace edit  •  Esc cancel",
+                    Style::default().fg(TEXT_MUTED),
+                )),
+            ];
+            f.render_widget(Paragraph::new(Text::from(lines)), inner);
+        }
+        SetupStep::EnterModel => {
+            let lines = vec![
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("  Provider: ", Style::default().fg(TEXT_MUTED)),
+                    Span::styled(
+                        wizard.preset().display_name(),
+                        Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Model Name (press Enter to keep default or edit):",
+                    Style::default().fg(TEXT_PRIMARY),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("  ❯ ", Style::default().fg(ACCENT)),
+                    Span::styled(wizard.model.clone(), Style::default().fg(TEXT_PRIMARY)),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Enter save/next  •  Backspace edit  •  Esc cancel",
+                    Style::default().fg(TEXT_MUTED),
+                )),
+            ];
+            f.render_widget(Paragraph::new(Text::from(lines)), inner);
+        }
+        SetupStep::EnterBaseUrl => {
+            let lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  API Endpoint URL:",
+                    Style::default().fg(TEXT_PRIMARY),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("  ❯ ", Style::default().fg(ACCENT)),
+                    Span::styled(wizard.base_url.clone(), Style::default().fg(TEXT_PRIMARY)),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Enter save  •  Backspace edit  •  Esc cancel",
+                    Style::default().fg(TEXT_MUTED),
+                )),
+            ];
+            f.render_widget(Paragraph::new(Text::from(lines)), inner);
+        }
     }
 }
 
