@@ -508,6 +508,30 @@ impl App {
             "/setup" => {
                 self.setup_wizard = Some(SetupWizardState::new());
             }
+            "/update" => {
+                if self.is_busy {
+                    self.cancel_task();
+                }
+                self.is_busy = true;
+                self.status_label = "Updating BOX…".to_string();
+                self.task_started_at = Some(Instant::now());
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    match run_self_update().await {
+                        Ok(msg) => {
+                            let _ = tx.send(AgentUpdate::ToolDone {
+                                name: "update".to_string(),
+                                ok: true,
+                                summary: msg,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(AgentUpdate::Error(format!("Update failed: {err}")));
+                        }
+                    }
+                    let _ = tx.send(AgentUpdate::Finished);
+                });
+            }
             "/mode" => {
                 if arg.is_empty() {
                     self.permission_mode = self.permission_mode.next();
@@ -1123,6 +1147,72 @@ pub fn compute_context_stats(history: &[Value], last: Option<&TokenUsage>) -> Co
         ctx_limit: CTX_LIMIT,
         pct,
     }
+}
+
+async fn run_self_update() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate current binary: {e}"))?;
+
+    // If running from a local git checkout (`.../target/release/box`), pull & rebuild in place
+    if let Some(repo_root) = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .filter(|p| p.join(".git").is_dir() && p.join("Cargo.toml").is_file())
+    {
+        let pull = tokio::process::Command::new("git")
+            .args(["pull", "--ff-only"])
+            .current_dir(repo_root)
+            .output()
+            .await
+            .map_err(|e| format!("git pull failed: {e}"))?;
+
+        if !pull.status.success() {
+            return Err(String::from_utf8_lossy(&pull.stderr).trim().to_string());
+        }
+
+        let build = tokio::process::Command::new("cargo")
+            .args(["build", "--release"])
+            .current_dir(repo_root)
+            .output()
+            .await
+            .map_err(|e| format!("cargo build failed: {e}"))?;
+
+        if !build.status.success() {
+            return Err(String::from_utf8_lossy(&build.stderr).trim().to_string());
+        }
+
+        return Ok(format!(
+            "Updated & rebuilt {} — restart box to use the new build",
+            repo_root.display()
+        ));
+    }
+
+    // Otherwise run install.sh targeting the current binary's directory
+    let install_dir = exe
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "$HOME/.local/bin".to_string());
+
+    let out = tokio::process::Command::new("bash")
+        .arg("-c")
+        .arg("curl -fsSL https://raw.githubusercontent.com/parameters-tools/box/main/install.sh | bash")
+        .env("BOX_INSTALL_DIR", &install_dir)
+        .output()
+        .await
+        .map_err(|e| format!("Installer failed: {e}"))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("Installer exited with {}", out.status)
+        } else {
+            stderr
+        });
+    }
+
+    Ok(format!(
+        "Updated binary in {install_dir} — restart box to use the new version"
+    ))
 }
 
 fn list_workspace_files(root: &PathBuf, max_depth: usize, limit: usize) -> Vec<String> {

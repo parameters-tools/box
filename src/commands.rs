@@ -22,6 +22,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Configure LLM provider, API key, and model",
     },
     SlashCommand {
+        name: "/update",
+        usage: "/update",
+        description: "Update BOX to the latest version from GitHub",
+    },
+    SlashCommand {
         name: "/mode",
         usage: "/mode [auto|ask|plan]",
         description: "Switch permission mode (same as Shift+Tab)",
