@@ -270,6 +270,15 @@ impl App {
         self.autocomplete_idx = 0;
     }
 
+    pub fn insert_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        self.input.insert_str(self.cursor, s);
+        self.cursor += s.len();
+        self.autocomplete_idx = 0;
+    }
+
     pub fn backspace(&mut self) {
         if self.cursor == 0 {
             return;
@@ -622,6 +631,9 @@ impl App {
             "/context" => {
                 self.show_context_modal = true;
             }
+            "/copy" => {
+                self.copy_last_response();
+            }
             "/compact" => {
                 if self.chat_history.len() <= 3 {
                     self.push_feed(
@@ -767,6 +779,42 @@ impl App {
             format!("Resumed conversation: {}", data.title),
             Some(format!("Workspace: {}", self.workspace.display())),
         );
+    }
+
+    pub fn copy_last_response(&mut self) {
+        let content = self
+            .feed
+            .iter()
+            .rev()
+            .find_map(|e| match e.kind {
+                FeedKind::Info if e.title == "BOX" => e.detail.clone(),
+                _ => None,
+            })
+            .or_else(|| {
+                self.feed
+                    .iter()
+                    .rev()
+                    .find_map(|e| e.detail.clone())
+            });
+
+        let Some(text) = content.filter(|s| !s.trim().is_empty()) else {
+            self.push_feed(FeedKind::Info, "Nothing to copy yet", None);
+            return;
+        };
+
+        match copy_to_clipboard(&text) {
+            Ok(tool) => {
+                let lines = text.lines().count();
+                self.push_feed(
+                    FeedKind::Success,
+                    format!("Copied {lines} line(s) to clipboard via {tool}"),
+                    None,
+                );
+            }
+            Err(e) => {
+                self.push_feed(FeedKind::Error, "Clipboard copy failed", Some(e));
+            }
+        }
     }
 
     pub fn apply_setup(&mut self, wizard: SetupWizardState) {
@@ -1228,6 +1276,36 @@ async fn run_self_update() -> Result<String, String> {
     Ok(format!(
         "Updated binary in {install_dir} — restart box to use the new version"
     ))
+}
+
+fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+
+    for (bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().map(|s| s.success()).unwrap_or(false) {
+                return Ok(*bin);
+            }
+        }
+    }
+
+    Err("No clipboard tool succeeded (install wl-copy, xclip, or xsel)".to_string())
 }
 
 fn list_workspace_files(root: &PathBuf, max_depth: usize, limit: usize) -> Vec<String> {

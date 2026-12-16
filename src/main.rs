@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use crossterm::{
     event::{
-        DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent,
-        KeyEventKind, KeyModifiers, MouseEventKind,
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -46,14 +46,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let backend = CrosstermBackend::new(stdout);
     Terminal::new(backend)
 }
 
 fn restore_terminal() -> io::Result<()> {
     disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture)?;
+    execute!(
+        io::stdout(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    )?;
     Ok(())
 }
 
@@ -92,6 +102,9 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
                 match ev {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         handle_key(&mut app, key);
+                    }
+                    Event::Paste(text) => {
+                        handle_paste(&mut app, &text);
                     }
                     Event::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::ScrollUp => {
@@ -203,6 +216,9 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.clear_input();
         }
+        KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.copy_last_response();
+        }
         KeyCode::Up => {
             if ac_open {
                 let len = ac_matches.len();
@@ -252,6 +268,28 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         }
         _ => {}
     }
+}
+
+fn handle_paste(app: &mut App, text: &str) {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if let Some(wizard) = &mut app.setup_wizard {
+        use crate::app::SetupStep;
+        let single = normalized.replace('\n', "");
+        match wizard.step {
+            SetupStep::EnterKey => wizard.api_key.push_str(single.trim()),
+            SetupStep::EnterModel => wizard.model.push_str(single.trim()),
+            SetupStep::EnterBaseUrl => wizard.base_url.push_str(single.trim()),
+            SetupStep::PickProvider => {}
+        }
+        return;
+    }
+    if let Some(picker) = &mut app.resume_picker {
+        let single = normalized.replace('\n', " ");
+        picker.query.push_str(&single);
+        picker.selected = 0;
+        return;
+    }
+    app.insert_str(&normalized);
 }
 
 fn handle_resume_picker_key(app: &mut App, key: KeyEvent) {

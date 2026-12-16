@@ -62,6 +62,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Summarize older turns to free context window space",
     },
     SlashCommand {
+        name: "/copy",
+        usage: "/copy",
+        description: "Copy the latest BOX response to clipboard",
+    },
+    SlashCommand {
         name: "/new",
         usage: "/new",
         description: "Start a new conversation (saves current session)",
