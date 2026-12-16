@@ -81,7 +81,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
 
         tokio::select! {
             _ = tick.tick() => {
-                if app.is_busy {
+                if app.is_busy || app.watch_state.is_some() {
                     app.spinner_tick = app.spinner_tick.wrapping_add(1);
                 }
             }

@@ -1396,6 +1396,7 @@ pub struct WatchSnapshot {
     pub health: String,
     pub restarts: u64,
     pub exit_code: i64,
+    pub cpu_pct: Option<f64>,
     pub stats: String,
 }
 
@@ -1448,13 +1449,13 @@ pub async fn probe_container_watch(container: &str) -> Result<WatchSnapshot, Str
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
 
-    let stats = if running {
-        Command::new("docker")
+    let (cpu_pct, stats) = if running {
+        let raw_stats = Command::new("docker")
             .args([
                 "stats",
                 "--no-stream",
                 "--format",
-                "CPU {{.CPUPerc}} • Mem {{.MemUsage}}",
+                "{{.CPUPerc}}|CPU {{.CPUPerc}} • Mem {{.MemUsage}}",
                 container,
             ])
             .output()
@@ -1462,10 +1463,16 @@ pub async fn probe_container_watch(container: &str) -> Result<WatchSnapshot, Str
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "stats n/a".to_string())
+            .unwrap_or_default();
+
+        if let Some((cpu_str, label)) = raw_stats.split_once('|') {
+            let parsed_cpu = cpu_str.trim().trim_end_matches('%').parse::<f64>().ok();
+            (parsed_cpu, label.to_string())
+        } else {
+            (None, "stats n/a".to_string())
+        }
     } else {
-        format!("exit {exit_code}")
+        (None, format!("exit {exit_code}"))
     };
 
     Ok(WatchSnapshot {
@@ -1475,6 +1482,7 @@ pub async fn probe_container_watch(container: &str) -> Result<WatchSnapshot, Str
         health,
         restarts,
         exit_code,
+        cpu_pct,
         stats,
     })
 }

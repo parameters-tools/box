@@ -107,6 +107,7 @@ impl SetupWizardState {
 pub struct WatchState {
     pub container: String,
     pub snapshot: Option<WatchSnapshot>,
+    pub cpu_history: Vec<f64>,
     pub cancel_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -757,6 +758,7 @@ impl App {
         self.watch_state = Some(WatchState {
             container: container.clone(),
             snapshot: None,
+            cpu_history: Vec::new(),
             cancel_tx: Some(cancel_tx),
         });
 
@@ -954,6 +956,12 @@ impl App {
             AgentUpdate::WatchTick(snap) => {
                 if let Some(ws) = &mut self.watch_state {
                     if ws.container == snap.container {
+                        if let Some(cpu) = snap.cpu_pct {
+                            ws.cpu_history.push(cpu);
+                            if ws.cpu_history.len() > 14 {
+                                ws.cpu_history.remove(0);
+                            }
+                        }
                         ws.snapshot = Some(snap);
                     }
                 }

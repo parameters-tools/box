@@ -21,6 +21,15 @@ const ERROR: Color = Color::Rgb(248, 113, 113);
 const BG_PANEL: Color = Color::Rgb(26, 28, 34);
 const BG_HIGHLIGHT: Color = Color::Rgb(48, 42, 40);
 
+const BANNER_GRADIENT: [Color; 6] = [
+    Color::Rgb(251, 191, 36), // Amber Gold
+    Color::Rgb(245, 158, 11), // Warm Amber
+    Color::Rgb(235, 136, 60), // Bright Terracotta
+    Color::Rgb(218, 119, 86), // Claude Code Terracotta
+    Color::Rgb(196, 98, 68),  // Deep Terracotta
+    Color::Rgb(168, 78, 52),  // Burnt Sienna
+];
+
 const ASCII_BOX: &[&str] = &[
     " ██████╗  ██████╗ ██╗  ██╗",
     " ██╔══██╗██╔═══██╗╚██╗██╔╝",
@@ -106,9 +115,10 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
     if area.height >= 9 {
         for (i, row) in ASCII_BOX.iter().enumerate() {
+            let row_color = BANNER_GRADIENT.get(i).copied().unwrap_or(ACCENT);
             let mut spans = vec![Span::styled(
                 *row,
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(row_color).add_modifier(Modifier::BOLD),
             )];
             if i == 1 {
                 spans.push(Span::styled(
@@ -292,8 +302,76 @@ fn render_feed(f: &mut Frame, area: Rect, app: &App) {
     let max_scroll = total_lines.saturating_sub(area.height);
     let scroll_top = max_scroll.saturating_sub(app.scroll_from_bottom.min(max_scroll));
 
-    let para = Paragraph::new(Text::from(lines)).scroll((scroll_top, 0));
-    f.render_widget(para, area);
+    if max_scroll > 0 && area.width > 12 {
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(10), Constraint::Length(1)])
+            .split(area);
+
+        let para = Paragraph::new(Text::from(lines)).scroll((scroll_top, 0));
+        f.render_widget(para, split[0]);
+
+        render_scrollbar(f, split[1], total_lines, area.height, scroll_top);
+
+        // Show "↓ PgDn" pill at bottom-right of feed when scrolled up
+        if app.scroll_from_bottom > 0 && split[0].width > 14 && split[0].height > 1 {
+            let badge = " ↓ PgDn ";
+            let bw = badge.len() as u16;
+            let badge_rect = Rect::new(
+                split[0].x + split[0].width.saturating_sub(bw + 1),
+                split[0].y + split[0].height - 1,
+                bw,
+                1,
+            );
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    badge,
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(ACCENT_SOFT)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                badge_rect,
+            );
+        }
+    } else {
+        let para = Paragraph::new(Text::from(lines)).scroll((scroll_top, 0));
+        f.render_widget(para, area);
+    }
+}
+
+fn render_scrollbar(
+    f: &mut Frame,
+    area: Rect,
+    total_lines: u16,
+    visible_lines: u16,
+    scroll_top: u16,
+) {
+    let h = area.height as usize;
+    if h == 0 || total_lines <= visible_lines {
+        return;
+    }
+    let max_scroll = (total_lines - visible_lines) as usize;
+    let thumb_size = ((visible_lines as usize * h) / total_lines as usize)
+        .max(1)
+        .min(h);
+    let track_space = h.saturating_sub(thumb_size);
+    let thumb_top = if max_scroll == 0 {
+        0
+    } else {
+        (scroll_top as usize * track_space) / max_scroll
+    };
+
+    let sb_lines: Vec<Line> = (0..h)
+        .map(|row| {
+            if row >= thumb_top && row < thumb_top + thumb_size {
+                Line::from(Span::styled("█", Style::default().fg(ACCENT_SOFT)))
+            } else {
+                Line::from(Span::styled("│", Style::default().fg(BORDER_DIM)))
+            }
+        })
+        .collect();
+    f.render_widget(Paragraph::new(Text::from(sb_lines)), area);
 }
 
 fn render_watch_bar(f: &mut Frame, area: Rect, app: &App) {
@@ -319,9 +397,18 @@ fn render_watch_bar(f: &mut Frame, area: Rect, app: &App) {
         (ACCENT_SOFT, "connecting...".to_string())
     };
 
-    let line = Line::from(vec![
+    // Pulsing heartbeat every ~0.5s (spinner_tick is 80ms)
+    let heart = if (app.spinner_tick / 6) % 2 == 0 {
+        "◉"
+    } else {
+        "◎"
+    };
+
+    let spark = render_cpu_sparkline(&ws.cpu_history);
+
+    let mut spans = vec![
         Span::styled(
-            " ◉ ",
+            format!(" {heart} "),
             Style::default()
                 .fg(status_color)
                 .add_modifier(Modifier::BOLD),
@@ -332,10 +419,36 @@ fn render_watch_bar(f: &mut Frame, area: Rect, app: &App) {
                 .fg(TEXT_PRIMARY)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(detail, Style::default().fg(status_color)),
-        Span::styled("  •  /unwatch", Style::default().fg(TEXT_MUTED)),
-    ]);
-    f.render_widget(Paragraph::new(line), area);
+    ];
+    if !spark.is_empty() {
+        spans.push(Span::styled(
+            format!("{spark}  "),
+            Style::default().fg(ACCENT),
+        ));
+    }
+    spans.push(Span::styled(detail, Style::default().fg(status_color)));
+    spans.push(Span::styled("  •  /unwatch", Style::default().fg(TEXT_MUTED)));
+
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_cpu_sparkline(history: &[f64]) -> String {
+    if history.is_empty() {
+        return String::new();
+    }
+    const BARS: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let max_val = history
+        .iter()
+        .copied()
+        .fold(5.0_f64, f64::max);
+    history
+        .iter()
+        .map(|&v| {
+            let norm = (v / max_val).clamp(0.0, 1.0);
+            let idx = ((norm * (BARS.len() - 1) as f64).round() as usize).min(BARS.len() - 1);
+            BARS[idx]
+        })
+        .collect()
 }
 
 fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
@@ -353,27 +466,20 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
         let spinner = app.current_spinner();
         let elapsed = app.elapsed_secs();
 
-        let line = Line::from(vec![
-            Span::styled(
-                format!(" {spinner} "),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{} ", app.status_label),
-                Style::default()
-                    .fg(TEXT_PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("({elapsed:.1}s • Esc to cancel)  "),
-                Style::default().fg(TEXT_MUTED),
-            ),
-            Span::styled(
-                ctx_label,
-                Style::default().fg(ctx_color).add_modifier(Modifier::BOLD),
-            ),
-        ]);
-        f.render_widget(Paragraph::new(line), area);
+        let mut spans = vec![Span::styled(
+            format!(" {spinner} "),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )];
+        spans.extend(shimmer_spans(&app.status_label, app.spinner_tick));
+        spans.push(Span::styled(
+            format!(" ({elapsed:.1}s • Esc to cancel)  "),
+            Style::default().fg(TEXT_MUTED),
+        ));
+        spans.push(Span::styled(
+            ctx_label,
+            Style::default().fg(ctx_color).add_modifier(Modifier::BOLD),
+        ));
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
     } else {
         let left = Line::from(vec![
             Span::styled(
@@ -423,6 +529,32 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
             f.render_widget(Paragraph::new(left), area);
         }
     }
+}
+
+fn shimmer_spans(text: &str, tick: usize) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let sweep = tick % (chars.len() + 6);
+    chars
+        .into_iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            let dist = i.abs_diff(sweep);
+            let color = if dist == 0 {
+                Color::Rgb(255, 245, 210)
+            } else if dist == 1 {
+                Color::Rgb(251, 191, 36)
+            } else {
+                TEXT_PRIMARY
+            };
+            Span::styled(
+                ch.to_string(),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )
+        })
+        .collect()
 }
 
 fn render_input_bar(f: &mut Frame, area: Rect, app: &App) {
