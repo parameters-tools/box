@@ -1,0 +1,1249 @@
+use ratatui::{
+    Frame,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span, Text},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph},
+};
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::{App, FeedKind};
+use crate::commands::matching_commands;
+
+// Claude Code Orange / Terracotta palette (#DA7756 / #EBA07D) + dark neutral frame
+const ACCENT: Color = Color::Rgb(218, 119, 86); // Claude Code Terracotta Orange
+const ACCENT_SOFT: Color = Color::Rgb(235, 160, 125); // Soft Peach Orange
+const TEXT_PRIMARY: Color = Color::Rgb(235, 235, 240);
+const TEXT_MUTED: Color = Color::Rgb(135, 138, 150);
+const BORDER_DIM: Color = Color::Rgb(72, 75, 88);
+const SUCCESS: Color = Color::Rgb(74, 222, 128);
+const ERROR: Color = Color::Rgb(248, 113, 113);
+const BG_PANEL: Color = Color::Rgb(26, 28, 34);
+const BG_HIGHLIGHT: Color = Color::Rgb(48, 42, 40);
+
+const ASCII_BOX: &[&str] = &[
+    " ██████╗  ██████╗ ██╗  ██╗",
+    " ██╔══██╗██╔═══██╗╚██╗██╔╝",
+    " ██████╔╝██║   ██║ ╚███╔╝ ",
+    " ██╔══██╗██║   ██║ ██╔██╗ ",
+    " ██████╔╝╚██████╔╝██╔╝ ██╗",
+    " ╚═════╝  ╚═════╝ ╚═╝  ╚═╝",
+];
+
+pub fn render(f: &mut Frame, app: &App) {
+    let area = f.area();
+
+    let inner_width = area.width.saturating_sub(6).max(10) as usize;
+    let wrapped_lines = count_wrapped_lines(&app.input, inner_width).clamp(1, 5) as u16;
+    let input_height = wrapped_lines + 2;
+    let header_height = if area.height >= 20 { 9 } else { 4 };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(header_height),
+            Constraint::Min(4),
+            Constraint::Length(1),
+            Constraint::Length(input_height),
+        ])
+        .split(area);
+
+    render_header(f, chunks[0], app);
+    render_feed(f, chunks[1], app);
+    render_status_bar(f, chunks[2], app);
+    render_input_bar(f, chunks[3], app);
+
+    let ac_matches = matching_commands(&app.input);
+    if !ac_matches.is_empty()
+        && app.resume_picker.is_none()
+        && app.pending_confirm.is_none()
+        && !app.show_context_modal
+    {
+        render_autocomplete(f, chunks[3], &ac_matches, app.autocomplete_idx);
+    }
+
+    if let Some(picker) = &app.resume_picker {
+        render_resume_picker(f, area, app, picker);
+    }
+
+    if let Some(confirm) = &app.pending_confirm {
+        render_confirm_modal(f, area, confirm);
+    }
+
+    if app.show_context_modal {
+        render_context_modal(f, area, app);
+    }
+}
+
+fn render_header(f: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_DIM));
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    if area.height >= 9 {
+        for (i, row) in ASCII_BOX.iter().enumerate() {
+            let mut spans = vec![Span::styled(
+                *row,
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )];
+            if i == 1 {
+                spans.push(Span::styled(
+                    "   Container Deployment Agent",
+                    Style::default()
+                        .fg(TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else if i == 2 {
+                spans.push(Span::styled(
+                    "   Dockerfile • Build • Smoke Test",
+                    Style::default().fg(TEXT_MUTED),
+                ));
+            } else if i == 4 {
+                spans.push(Span::styled(
+                    format!(
+                        "   Docker: {}",
+                        if app.docker_ok { "connected" } else { "offline" }
+                    ),
+                    Style::default().fg(if app.docker_ok { SUCCESS } else { ERROR }),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(
+                " BOX ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  Container Deployment Agent",
+                Style::default().fg(TEXT_MUTED),
+            ),
+        ]));
+    }
+
+    lines.push(Line::from(vec![
+        Span::styled(" Dir: ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            app.workspace.display().to_string(),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("   Model: ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            format!(
+                "{} ({})",
+                app.agent_config.model,
+                app.agent_config.provider.label()
+            ),
+            Style::default().fg(ACCENT_SOFT),
+        ),
+    ]));
+
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+fn render_feed(f: &mut Frame, area: Rect, app: &App) {
+    let mut lines: Vec<Line> = Vec::new();
+
+    for entry in &app.feed {
+        match entry.kind {
+            FeedKind::UserPrompt => {
+                lines.push(Line::from(""));
+                let mut first = true;
+                for text_line in entry.title.lines() {
+                    if first {
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                " ❯ ",
+                                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                text_line.to_string(),
+                                Style::default().fg(TEXT_PRIMARY),
+                            ),
+                        ]));
+                        first = false;
+                    } else {
+                        lines.push(Line::from(vec![
+                            Span::raw("   "),
+                            Span::styled(
+                                text_line.to_string(),
+                                Style::default().fg(TEXT_PRIMARY),
+                            ),
+                        ]));
+                    }
+                }
+            }
+            FeedKind::Info => {
+                lines.push(Line::from(vec![
+                    Span::styled(" ● ", Style::default().fg(ACCENT_SOFT)),
+                    Span::styled(entry.title.clone(), Style::default().fg(TEXT_PRIMARY)),
+                ]));
+            }
+            FeedKind::Tool => {
+                lines.push(Line::from(vec![
+                    Span::styled(" ● ", Style::default().fg(ACCENT)),
+                    Span::styled(entry.title.clone(), Style::default().fg(ACCENT_SOFT)),
+                ]));
+            }
+            FeedKind::Success => {
+                lines.push(Line::from(vec![
+                    Span::styled(" ✓ ", Style::default().fg(SUCCESS)),
+                    Span::styled(entry.title.clone(), Style::default().fg(SUCCESS)),
+                ]));
+            }
+            FeedKind::Error => {
+                lines.push(Line::from(vec![
+                    Span::styled(" ✗ ", Style::default().fg(ERROR)),
+                    Span::styled(entry.title.clone(), Style::default().fg(ERROR)),
+                ]));
+            }
+        }
+
+        if let Some(detail) = &entry.detail {
+            render_markdown_detail(detail, area.width, &mut lines);
+        }
+    }
+
+    // Breathing room above the bottom status bar
+    lines.push(Line::from(""));
+
+    let total_lines = lines.len() as u16;
+    let max_scroll = total_lines.saturating_sub(area.height);
+    let scroll_top = max_scroll.saturating_sub(app.scroll_from_bottom.min(max_scroll));
+
+    let para = Paragraph::new(Text::from(lines)).scroll((scroll_top, 0));
+    f.render_widget(para, area);
+}
+
+fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
+    if app.is_busy {
+        let spinner = app.current_spinner();
+        let elapsed = app.elapsed_secs();
+
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" {spinner} "),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{} ", app.status_label),
+                Style::default()
+                    .fg(TEXT_PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("({elapsed:.1}s • Esc to cancel)"),
+                Style::default().fg(TEXT_MUTED),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(line), area);
+    } else {
+        let line = Line::from(vec![
+            Span::styled(
+                " Enter ",
+                Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("deploy   ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(
+                "/ ",
+                Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("commands   ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(
+                "Ctrl+J ",
+                Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("newline   ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(
+                "PgUp/PgDn ",
+                Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("scroll   ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(
+                "Ctrl+C ",
+                Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("quit", Style::default().fg(TEXT_MUTED)),
+        ]);
+        f.render_widget(Paragraph::new(line), area);
+    }
+}
+
+fn render_input_bar(f: &mut Frame, area: Rect, app: &App) {
+    let border_color = if app.is_busy { ACCENT_SOFT } else { ACCENT };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color));
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if app.input.is_empty() {
+        let placeholder = Line::from(vec![
+            Span::styled(
+                " ❯ ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Describe what to containerize & test, or type / for commands...",
+                Style::default().fg(TEXT_MUTED),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(placeholder), inner);
+        if app.resume_picker.is_none()
+            && app.pending_confirm.is_none()
+            && !app.show_context_modal
+        {
+            f.set_cursor_position((inner.x + 3, inner.y));
+        }
+        return;
+    }
+
+    let inner_width = inner.width.saturating_sub(3).max(1) as usize;
+    let wrapped = wrap_with_cursor(&app.input, app.cursor, inner_width);
+
+    let mut lines: Vec<Line> = Vec::new();
+    for (idx, text) in wrapped.lines.iter().enumerate() {
+        let prefix = if idx == 0 {
+            Span::styled(
+                " ❯ ",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw("   ")
+        };
+        lines.push(Line::from(vec![
+            prefix,
+            Span::styled(text.clone(), Style::default().fg(TEXT_PRIMARY)),
+        ]));
+    }
+
+    let max_vis = inner.height as usize;
+    let scroll_y = wrapped.cursor_row.saturating_sub(max_vis.saturating_sub(1));
+
+    let para = Paragraph::new(Text::from(lines)).scroll((scroll_y as u16, 0));
+    f.render_widget(para, inner);
+
+    let cy = inner.y + (wrapped.cursor_row - scroll_y) as u16;
+    let cx = inner.x + 3 + wrapped.cursor_col as u16;
+    if app.resume_picker.is_none()
+        && app.pending_confirm.is_none()
+        && !app.show_context_modal
+        && cy < inner.y + inner.height
+        && cx < inner.x + inner.width
+    {
+        f.set_cursor_position((cx, cy));
+    }
+}
+
+fn render_context_modal(f: &mut Frame, area: Rect, app: &App) {
+    let width = area.width.min(68).max(42);
+    let height = 14u16;
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let modal = Rect::new(x, y, width, height);
+
+    f.render_widget(Clear, modal);
+    let block = Block::default()
+        .title(Span::styled(
+            " Context & Token Usage (Esc to close) ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .style(Style::default().bg(BG_PANEL));
+
+    let inner = block.inner(modal);
+    f.render_widget(block, modal);
+
+    let stats = crate::app::compute_context_stats(&app.chat_history, app.last_usage.as_ref());
+    let bar_w = (inner.width as usize).saturating_sub(6).min(34).max(12);
+    let filled = ((stats.pct / 100.0) * bar_w as f64).round() as usize;
+    let filled_bar = "█".repeat(filled.min(bar_w));
+    let empty_bar = "░".repeat(bar_w.saturating_sub(filled));
+
+    let last_turn = if let Some(u) = &app.last_usage {
+        format!(
+            "In {}  •  Out {}  •  Total {}",
+            u.prompt_tokens, u.completion_tokens, u.total_tokens
+        )
+    } else {
+        format!("~{} est. tokens (no turns yet)", stats.est_history_tokens)
+    };
+
+    let lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  Model      ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(
+                format!(
+                    "{} ({})",
+                    app.agent_config.model,
+                    app.agent_config.provider.label()
+                ),
+                Style::default()
+                    .fg(TEXT_PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  [", Style::default().fg(BORDER_DIM)),
+            Span::styled(filled_bar, Style::default().fg(ACCENT)),
+            Span::styled(empty_bar, Style::default().fg(BORDER_DIM)),
+            Span::styled("] ", Style::default().fg(BORDER_DIM)),
+            Span::styled(
+                format!("{:.1}%", stats.pct),
+                Style::default()
+                    .fg(ACCENT_SOFT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  Capacity   ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(
+                format!("{} / {} tokens", stats.active_tokens, stats.ctx_limit),
+                Style::default().fg(TEXT_PRIMARY),
+            ),
+        ]),
+        Line::from(Span::styled(
+            format!("  {}", "─".repeat((inner.width as usize).saturating_sub(4))),
+            Style::default().fg(BORDER_DIM),
+        )),
+        Line::from(vec![
+            Span::styled("  Messages   ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(
+                format!(
+                    "{} user  •  {} assistant  •  {} tool",
+                    stats.user_msgs, stats.assistant_msgs, stats.tool_msgs
+                ),
+                Style::default().fg(TEXT_PRIMARY),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  Last Turn  ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(last_turn, Style::default().fg(ACCENT_SOFT)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Session    ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(
+                format!(
+                    "In {}  •  Out {}  •  Total {}",
+                    app.total_usage.prompt_tokens,
+                    app.total_usage.completion_tokens,
+                    app.total_usage.total_tokens
+                ),
+                Style::default().fg(SUCCESS),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Esc / Enter to close  •  /clear or /new to reset",
+            Style::default().fg(TEXT_MUTED),
+        )),
+    ];
+
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+fn render_confirm_modal(f: &mut Frame, area: Rect, confirm: &crate::app::ConfirmPrompt) {
+    let width = area.width.min(62).max(36);
+    let height = 8u16;
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let modal = Rect::new(x, y, width, height);
+
+    f.render_widget(Clear, modal);
+    let block = Block::default()
+        .title(Span::styled(
+            " Confirm Destructive Action ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .style(Style::default().bg(BG_PANEL));
+
+    let inner = block.inner(modal);
+    f.render_widget(block, modal);
+
+    let yes_style = if confirm.selected_yes {
+        Style::default()
+            .fg(Color::Black)
+            .bg(SUCCESS)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(TEXT_PRIMARY).bg(BG_HIGHLIGHT)
+    };
+    let no_style = if !confirm.selected_yes {
+        Style::default()
+            .fg(Color::Black)
+            .bg(ERROR)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(TEXT_PRIMARY).bg(BG_HIGHLIGHT)
+    };
+
+    let lines = vec![
+        Line::from(Span::styled(
+            format!(" {}", confirm.title),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!(" {}", confirm.detail),
+            Style::default().fg(ACCENT_SOFT),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("   "),
+            Span::styled("  Yes (y)  ", yes_style),
+            Span::raw("    "),
+            Span::styled("  No (n)  ", no_style),
+        ]),
+        Line::from(Span::styled(
+            "   y / n  •  Left/Right  •  Enter to confirm",
+            Style::default().fg(TEXT_MUTED),
+        )),
+    ];
+
+    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+fn render_resume_picker(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    picker: &crate::app::ResumePickerState,
+) {
+    let width = area.width.min(78).max(40);
+    let height = area.height.min(20).max(10);
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let modal = Rect::new(x, y, width, height);
+
+    f.render_widget(Clear, modal);
+    let block = Block::default()
+        .title(Span::styled(
+            " Resume Conversation (Enter = Load, Esc = Close) ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .style(Style::default().bg(BG_PANEL));
+
+    let inner = block.inner(modal);
+    f.render_widget(block, modal);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(3)])
+        .split(inner);
+
+    let search_line = Line::from(vec![
+        Span::styled(" Filter: ", Style::default().fg(ACCENT_SOFT)),
+        Span::styled(
+            if picker.query.is_empty() {
+                "type to filter by title or directory...".to_string()
+            } else {
+                picker.query.clone()
+            },
+            Style::default().fg(if picker.query.is_empty() {
+                TEXT_MUTED
+            } else {
+                TEXT_PRIMARY
+            }),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(search_line), chunks[0]);
+
+    let filtered = picker.filtered();
+    let list_height = chunks[1].height as usize;
+    let sel = if filtered.is_empty() {
+        0
+    } else {
+        picker.selected.min(filtered.len() - 1)
+    };
+    let start = sel.saturating_sub(list_height.saturating_sub(1));
+
+    let items: Vec<ListItem> = filtered
+        .iter()
+        .skip(start)
+        .take(list_height)
+        .enumerate()
+        .map(|(offset, s)| {
+            let idx = start + offset;
+            let is_sel = idx == sel;
+            let is_active = s.id == app.session_id;
+            let bg = if is_sel { BG_HIGHLIGHT } else { BG_PANEL };
+            let marker = if is_active { "● " } else { "  " };
+            let ws_short = s
+                .workspace
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| s.workspace.display().to_string());
+            let title_trim: String = s.title.chars().take(38).collect();
+            ListItem::new(Line::from(vec![
+                Span::styled(marker, Style::default().fg(SUCCESS).bg(bg)),
+                Span::styled(
+                    format!("{:<40}", title_trim),
+                    Style::default()
+                        .fg(if is_sel { ACCENT } else { TEXT_PRIMARY })
+                        .bg(bg)
+                        .add_modifier(if is_sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(
+                    format!(" [{ws_short}]"),
+                    Style::default().fg(TEXT_MUTED).bg(bg),
+                ),
+            ]))
+            .style(Style::default().bg(bg))
+        })
+        .collect();
+
+    f.render_widget(List::new(items), chunks[1]);
+}
+
+fn render_autocomplete(
+    f: &mut Frame,
+    input_area: Rect,
+    matches: &[&crate::commands::SlashCommand],
+    selected: usize,
+) {
+    let total = matches.len();
+    let max_visible = total.min(7);
+    let sel = selected.min(total.saturating_sub(1));
+    let start = sel.saturating_sub(max_visible.saturating_sub(1));
+
+    let height = (max_visible as u16) + 2;
+    let width = input_area.width.min(72);
+    let y = input_area.y.saturating_sub(height);
+    let popup = Rect::new(input_area.x, y, width, height);
+
+    f.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(Span::styled(
+            format!(" Commands ({}/{}, Tab / Enter) ", sel + 1, total),
+            Style::default().fg(ACCENT_SOFT),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_DIM))
+        .style(Style::default().bg(BG_PANEL));
+
+    let items: Vec<ListItem> = matches
+        .iter()
+        .skip(start)
+        .take(max_visible)
+        .enumerate()
+        .map(|(offset, cmd)| {
+            let i = start + offset;
+            let is_sel = i == sel;
+            let bg = if is_sel { BG_HIGHLIGHT } else { BG_PANEL };
+            let name_style = if is_sel {
+                Style::default()
+                    .fg(ACCENT)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT_PRIMARY).bg(bg)
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {:<18}", cmd.usage), name_style),
+                Span::styled(
+                    cmd.description,
+                    Style::default().fg(TEXT_MUTED).bg(bg),
+                ),
+            ]))
+            .style(Style::default().bg(bg))
+        })
+        .collect();
+
+    f.render_widget(List::new(items).block(block), popup);
+}
+
+struct WrappedInput {
+    lines: Vec<String>,
+    cursor_row: usize,
+    cursor_col: usize,
+}
+
+fn wrap_with_cursor(input: &str, cursor_byte: usize, max_width: usize) -> WrappedInput {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_w = 0usize;
+    let mut cursor_row = 0usize;
+    let mut cursor_col = 0usize;
+    let mut placed_cursor = false;
+
+    for (idx, ch) in input.char_indices() {
+        if !placed_cursor && idx >= cursor_byte {
+            cursor_row = lines.len();
+            cursor_col = current_w;
+            placed_cursor = true;
+        }
+        if ch == '\n' {
+            lines.push(current);
+            current = String::new();
+            current_w = 0;
+            continue;
+        }
+        let cw = ch.to_string().width();
+        if current_w + cw > max_width && !current.is_empty() {
+            lines.push(current);
+            current = String::new();
+            current_w = 0;
+        }
+        current.push(ch);
+        current_w += cw;
+    }
+
+    if !placed_cursor {
+        cursor_row = lines.len();
+        cursor_col = current_w;
+    }
+    lines.push(current);
+
+    WrappedInput {
+        lines,
+        cursor_row,
+        cursor_col,
+    }
+}
+
+fn count_wrapped_lines(input: &str, max_width: usize) -> usize {
+    wrap_with_cursor(input, input.len(), max_width).lines.len()
+}
+
+fn render_markdown_detail(detail: &str, total_width: u16, out: &mut Vec<Line<'static>>) {
+    let mut in_code_block = false;
+    let mut code_lang = String::new();
+    let mut first = true;
+    let content_width = total_width.saturating_sub(7).max(20) as usize;
+    let raw_lines: Vec<String> = detail
+        .lines()
+        .map(|r| r.replace('\t', "    ").replace('\r', ""))
+        .collect();
+
+    let mut idx = 0;
+    while idx < raw_lines.len() {
+        let raw_line = &raw_lines[idx];
+        let trimmed = raw_line.trim_start();
+        let prefix = if first {
+            first = false;
+            "   ⎿  "
+        } else {
+            "      "
+        };
+
+        if trimmed.starts_with("```") {
+            in_code_block = !in_code_block;
+            let lang = trimmed.trim_start_matches('`').trim();
+            if in_code_block {
+                code_lang = lang.to_lowercase();
+                let mut spans = vec![
+                    Span::styled(prefix, Style::default().fg(BORDER_DIM)),
+                    Span::styled("┌─", Style::default().fg(ACCENT)),
+                ];
+                if !lang.is_empty() {
+                    spans.push(Span::styled(
+                        format!(" {lang}"),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                out.push(Line::from(spans));
+            } else {
+                code_lang.clear();
+                out.push(Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(BORDER_DIM)),
+                    Span::styled("└─", Style::default().fg(ACCENT)),
+                ]));
+            }
+            idx += 1;
+            continue;
+        }
+
+        if in_code_block {
+            let mut code_spans = vec![Span::styled("│ ", Style::default().fg(ACCENT))];
+            code_spans.extend(highlight_code_line(raw_line, &code_lang));
+            push_wrapped_spans(prefix, "      ", code_spans, content_width, out);
+            idx += 1;
+            continue;
+        }
+
+        // Horizontal rule: --- / *** / ___
+        if is_horizontal_rule(trimmed) {
+            let rule_w = content_width.min(48);
+            out.push(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(BORDER_DIM)),
+                Span::styled("─".repeat(rule_w), Style::default().fg(BORDER_DIM)),
+            ]));
+            idx += 1;
+            continue;
+        }
+
+        // Blockquote: > ...
+        if let Some(quote) = trimmed.strip_prefix("> ").or_else(|| {
+            if trimmed == ">" {
+                Some("")
+            } else {
+                None
+            }
+        }) {
+            let mut q_spans = vec![Span::styled("▎ ", Style::default().fg(ACCENT))];
+            q_spans.extend(parse_inline_with_base(
+                quote,
+                Style::default().fg(TEXT_MUTED).add_modifier(Modifier::ITALIC),
+            ));
+            push_wrapped_spans(prefix, "      ", q_spans, content_width, out);
+            idx += 1;
+            continue;
+        }
+
+        // Detect Markdown table block: line contains '|' and next line is a separator like |---|---|
+        if is_table_row(trimmed)
+            && idx + 1 < raw_lines.len()
+            && is_table_separator(raw_lines[idx + 1].trim())
+        {
+            let mut table_rows = Vec::new();
+            table_rows.push(parse_table_cells(trimmed));
+            idx += 2; // skip header + separator
+            while idx < raw_lines.len() {
+                let row_trimmed = raw_lines[idx].trim();
+                if row_trimmed.is_empty() || !row_trimmed.contains('|') {
+                    break;
+                }
+                if !is_table_separator(row_trimmed) {
+                    table_rows.push(parse_table_cells(row_trimmed));
+                }
+                idx += 1;
+            }
+            render_markdown_table(prefix, &table_rows, content_width, out);
+            continue;
+        }
+
+        if let Some(heading) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            let h_style = Style::default()
+                .fg(ACCENT_SOFT)
+                .add_modifier(Modifier::BOLD);
+            let h_spans = parse_inline_with_base(heading, h_style);
+            push_wrapped_spans(prefix, "      ", h_spans, content_width, out);
+            idx += 1;
+            continue;
+        }
+
+        let content_line =
+            if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+                format!("• {rest}")
+            } else {
+                raw_line.clone()
+            };
+
+        let spans = parse_inline_markdown(&content_line);
+        push_wrapped_spans(prefix, "      ", spans, content_width, out);
+        idx += 1;
+    }
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let t = line.trim();
+    t.len() >= 3
+        && (t.chars().all(|c| c == '-' || c == ' ') && t.matches('-').count() >= 3
+            || t.chars().all(|c| c == '*' || c == ' ') && t.matches('*').count() >= 3
+            || t.chars().all(|c| c == '_' || c == ' ') && t.matches('_').count() >= 3)
+}
+
+fn highlight_code_line(line: &str, lang: &str) -> Vec<Span<'static>> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return vec![Span::styled(
+            line.to_string(),
+            Style::default().fg(TEXT_MUTED),
+        )];
+    }
+
+    if lang.contains("docker") {
+        let keywords = [
+            "FROM",
+            "WORKDIR",
+            "COPY",
+            "ADD",
+            "RUN",
+            "ENV",
+            "ARG",
+            "EXPOSE",
+            "USER",
+            "HEALTHCHECK",
+            "CMD",
+            "ENTRYPOINT",
+            "LABEL",
+            "VOLUME",
+        ];
+        if let Some((first_word, rest)) = trimmed.split_once(char::is_whitespace) {
+            let upper = first_word.to_uppercase();
+            if keywords.contains(&upper.as_str()) {
+                let indent_len = line.len() - trimmed.len();
+                let indent = &line[..indent_len];
+                return vec![
+                    Span::raw(indent.to_string()),
+                    Span::styled(
+                        first_word.to_string(),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {rest}"),
+                        Style::default().fg(ACCENT_SOFT),
+                    ),
+                ];
+            }
+        }
+    }
+
+    // Highlight inline # comment at end of shell/yaml lines
+    if let Some(pos) = line.find(" #") {
+        let (code_part, comment_part) = line.split_at(pos);
+        return vec![
+            Span::styled(code_part.to_string(), Style::default().fg(ACCENT_SOFT)),
+            Span::styled(comment_part.to_string(), Style::default().fg(TEXT_MUTED)),
+        ];
+    }
+
+    vec![Span::styled(
+        line.to_string(),
+        Style::default().fg(ACCENT_SOFT),
+    )]
+}
+
+fn is_table_row(line: &str) -> bool {
+    let t = line.trim();
+    t.contains('|') && t.split('|').count() >= 2
+}
+
+fn is_table_separator(line: &str) -> bool {
+    let t = line.trim();
+    if !t.contains('-') || !t.contains('|') {
+        return false;
+    }
+    t.chars()
+        .all(|c| matches!(c, '|' | '-' | ':' | ' '))
+}
+
+fn parse_table_cells(line: &str) -> Vec<String> {
+    let mut t = line.trim();
+    if let Some(rest) = t.strip_prefix('|') {
+        t = rest;
+    }
+    if let Some(rest) = t.strip_suffix('|') {
+        t = rest;
+    }
+    t.split('|').map(|c| c.trim().to_string()).collect()
+}
+
+fn render_markdown_table(
+    first_prefix: &'static str,
+    rows: &[Vec<String>],
+    max_width: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+    let mut col_widths = vec![1usize; col_count];
+
+    for row in rows {
+        for (c, cell) in row.iter().enumerate() {
+            let parsed = parse_inline_markdown(cell);
+            let vis_w: usize = parsed.iter().map(|s| s.content.width()).sum();
+            col_widths[c] = col_widths[c].max(vis_w);
+        }
+    }
+
+    // Clamp total table width if terminal is narrow
+    let overhead = col_count * 3 + 1;
+    let avail = max_width.saturating_sub(overhead);
+    let total_w: usize = col_widths.iter().sum();
+    if total_w > avail && avail >= col_count * 3 {
+        let last = col_count - 1;
+        let other: usize = col_widths[..last].iter().sum();
+        if avail > other + 4 {
+            col_widths[last] = avail - other;
+        }
+    }
+
+    let make_border = |left: &str, mid: &str, right: &str| -> String {
+        let segs: Vec<String> = col_widths.iter().map(|&w| "─".repeat(w + 2)).collect();
+        format!("{left}{}{right}", segs.join(mid))
+    };
+
+    out.push(Line::from(vec![
+        Span::styled(first_prefix, Style::default().fg(BORDER_DIM)),
+        Span::styled(make_border("┌", "┬", "┐"), Style::default().fg(BORDER_DIM)),
+    ]));
+
+    for (r_idx, row) in rows.iter().enumerate() {
+        let mut spans = vec![
+            Span::styled("      ", Style::default().fg(BORDER_DIM)),
+            Span::styled("│", Style::default().fg(BORDER_DIM)),
+        ];
+        for (c_idx, &w) in col_widths.iter().enumerate() {
+            let raw_cell = row.get(c_idx).map(String::as_str).unwrap_or("");
+            let base = if r_idx == 0 {
+                Style::default()
+                    .fg(ACCENT_SOFT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT_PRIMARY)
+            };
+            let cell_spans = parse_inline_with_base(raw_cell, base);
+            let vis_w: usize = cell_spans.iter().map(|s| s.content.width()).sum();
+
+            spans.push(Span::raw(" "));
+            if vis_w <= w {
+                spans.extend(cell_spans);
+                spans.push(Span::raw(" ".repeat(w - vis_w + 1)));
+            } else {
+                // Truncate gracefully to fit column width
+                let plain: String = cell_spans.iter().map(|s| s.content.as_ref()).collect();
+                let mut clipped = String::new();
+                let mut cw = 0;
+                for ch in plain.chars() {
+                    let ch_w = ch.to_string().width();
+                    if cw + ch_w + 1 > w {
+                        clipped.push('…');
+                        cw += 1;
+                        break;
+                    }
+                    clipped.push(ch);
+                    cw += ch_w;
+                }
+                spans.push(Span::styled(clipped, base));
+                spans.push(Span::raw(" ".repeat(w.saturating_sub(cw) + 1)));
+            }
+            spans.push(Span::styled("│", Style::default().fg(BORDER_DIM)));
+        }
+        out.push(Line::from(spans));
+
+        if r_idx == 0 && rows.len() > 1 {
+            out.push(Line::from(vec![
+                Span::styled("      ", Style::default().fg(BORDER_DIM)),
+                Span::styled(make_border("├", "┼", "┤"), Style::default().fg(BORDER_DIM)),
+            ]));
+        }
+    }
+
+    out.push(Line::from(vec![
+        Span::styled("      ", Style::default().fg(BORDER_DIM)),
+        Span::styled(make_border("└", "┴", "┘"), Style::default().fg(BORDER_DIM)),
+    ]));
+}
+
+/// Word-wrap styled spans within `max_width` while keeping a consistent left gutter.
+/// Keeps adjacent non-whitespace spans (e.g. `(` + `` `code` `` + `)`) together as one word cluster.
+fn push_wrapped_spans(
+    first_prefix: &'static str,
+    rest_prefix: &'static str,
+    spans: Vec<Span<'static>>,
+    max_width: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    if spans.is_empty() {
+        out.push(Line::from(vec![Span::styled(
+            first_prefix,
+            Style::default().fg(BORDER_DIM),
+        )]));
+        return;
+    }
+
+    // Group into whitespace tokens and non-whitespace word clusters (preserving per-segment styles)
+    enum Cluster {
+        Space(Vec<(String, Style)>),
+        Word(Vec<(String, Style)>),
+    }
+
+    let mut clusters: Vec<Cluster> = Vec::new();
+    for span in spans {
+        let style = span.style;
+        let mut cur = String::new();
+        let mut cur_ws: Option<bool> = None;
+
+        let flush = |buf: String, is_ws: bool, clusters: &mut Vec<Cluster>| {
+            if buf.is_empty() {
+                return;
+            }
+            if is_ws {
+                match clusters.last_mut() {
+                    Some(Cluster::Space(seg)) => seg.push((buf, style)),
+                    _ => clusters.push(Cluster::Space(vec![(buf, style)])),
+                }
+            } else {
+                match clusters.last_mut() {
+                    Some(Cluster::Word(seg)) => seg.push((buf, style)),
+                    _ => clusters.push(Cluster::Word(vec![(buf, style)])),
+                }
+            }
+        };
+
+        for ch in span.content.chars() {
+            let is_ws = ch.is_whitespace();
+            if cur_ws == Some(is_ws) || cur_ws.is_none() {
+                cur.push(ch);
+                cur_ws = Some(is_ws);
+            } else {
+                flush(std::mem::take(&mut cur), cur_ws.unwrap_or(false), &mut clusters);
+                cur.push(ch);
+                cur_ws = Some(is_ws);
+            }
+        }
+        flush(cur, cur_ws.unwrap_or(false), &mut clusters);
+    }
+
+    let mut current_spans: Vec<Span<'static>> = vec![Span::styled(
+        first_prefix,
+        Style::default().fg(BORDER_DIM),
+    )];
+    let mut current_w = 0usize;
+
+    for cluster in clusters {
+        let (segs, is_ws) = match cluster {
+            Cluster::Space(s) => (s, true),
+            Cluster::Word(s) => (s, false),
+        };
+        let cw: usize = segs.iter().map(|(t, _)| t.width()).sum();
+
+        if current_w > 0 && current_w + cw > max_width {
+            out.push(Line::from(current_spans));
+            current_spans = vec![Span::styled(
+                rest_prefix,
+                Style::default().fg(BORDER_DIM),
+            )];
+            current_w = 0;
+            if is_ws {
+                continue;
+            }
+        }
+
+        current_w += cw;
+        for (t, style) in segs {
+            current_spans.push(Span::styled(t, style));
+        }
+    }
+
+    out.push(Line::from(current_spans));
+}
+
+fn parse_inline_markdown(text: &str) -> Vec<Span<'static>> {
+    parse_inline_with_base(text, Style::default().fg(TEXT_PRIMARY))
+}
+
+fn parse_inline_with_base(text: &str, base_style: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        // Inline code: `...`
+        if chars[i] == '`' {
+            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '`') {
+                if !buf.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut buf), base_style));
+                }
+                let code: String = chars[i + 1..i + 1 + end].iter().collect();
+                let code_style = base_style.fg(ACCENT_SOFT).bg(BG_HIGHLIGHT);
+                spans.push(Span::styled(code, code_style));
+                i += end + 2;
+                continue;
+            }
+        }
+
+        // Bold: **...** (recursively parses inner `code` spans)
+        if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
+            if let Some(end) = chars[i + 2..]
+                .windows(2)
+                .position(|w| w[0] == '*' && w[1] == '*')
+            {
+                if !buf.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut buf), base_style));
+                }
+                let inner: String = chars[i + 2..i + 2 + end].iter().collect();
+                let bold_style = base_style.add_modifier(Modifier::BOLD);
+                spans.extend(parse_inline_with_base(&inner, bold_style));
+                i += end + 4;
+                continue;
+            }
+        }
+
+        buf.push(chars[i]);
+        i += 1;
+    }
+
+    if !buf.is_empty() {
+        spans.push(Span::styled(buf, base_style));
+    }
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nested_code_inside_bold() {
+        let spans = parse_inline_markdown("**clear `Dockerfile` now**");
+        let texts: Vec<&str> = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(texts, vec!["clear ", "Dockerfile", " now"]);
+        assert!(spans[1].style.add_modifier == Modifier::BOLD);
+        assert_eq!(spans[1].style.bg, Some(BG_HIGHLIGHT));
+    }
+
+    #[test]
+    fn keeps_parens_with_inline_code_on_wrap() {
+        let spans = parse_inline_markdown("Based on (`box-demo-api`), ok");
+        let mut out = Vec::new();
+        push_wrapped_spans("   ⎿  ", "      ", spans, 12, &mut out);
+        let rendered: Vec<String> = out
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect();
+        assert!(rendered.iter().any(|line| line.contains("(`box-demo-api`),") || line.contains("(box-demo-api),")));
+    }
+
+    #[test]
+    fn renders_markdown_table_with_box_borders() {
+        let md = "| File | Purpose |\n|---|---|\n| `app.py` | HTTP server |";
+        let mut out = Vec::new();
+        render_markdown_detail(md, 80, &mut out);
+        let rendered: Vec<String> = out
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect();
+        assert!(rendered.iter().any(|l| l.contains('┌') && l.contains('┬')));
+        assert!(rendered.iter().any(|l| l.contains("app.py") && l.contains("HTTP server")));
+        assert!(rendered.iter().any(|l| l.contains('└') && l.contains('┴')));
+    }
+}
