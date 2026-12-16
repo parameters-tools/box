@@ -82,8 +82,8 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Show commands and keyboard shortcuts",
     },
     SlashCommand {
-        name: "/quit",
-        usage: "/quit",
+        name: "/exit",
+        usage: "/exit",
         description: "Exit BOX",
     },
 ];

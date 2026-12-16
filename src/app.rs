@@ -715,7 +715,7 @@ impl App {
                          /resume [query]  Resume a previous conversation\n\
                          /status          Show workspace, Docker, and LLM status\n\
                          /clear           Clear transcript & memory\n\
-                         /quit            Exit BOX\n\
+                         /exit            Exit BOX\n\
                          Tools: inspect_repo • read_file • write_dockerfile • docker_build • docker_test"
                             .to_string(),
                     ),
