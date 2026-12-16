@@ -51,6 +51,8 @@ pub struct ToolStep {
     pub name: String,
     pub status: StepStatus,
     pub detail: String,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +174,7 @@ pub struct App {
     pub status_label: String,
     pub progress: f64,
     pub task_started_at: Option<Instant>,
+    pub step_started_at: Option<Instant>,
     pub spinner_tick: usize,
     pub cancel_tx: Option<oneshot::Sender<()>>,
 
@@ -229,6 +232,7 @@ impl App {
             status_label: String::new(),
             progress: 0.0,
             task_started_at: None,
+            step_started_at: None,
             spinner_tick: 0,
             cancel_tx: None,
             autocomplete_idx: 0,
@@ -857,10 +861,12 @@ impl App {
             }
             AgentUpdate::ToolStart { name, detail } => {
                 self.is_streaming_reply = false;
+                self.step_started_at = Some(Instant::now());
                 let step = ToolStep {
                     name,
                     status: StepStatus::Running,
                     detail,
+                    duration_secs: None,
                 };
                 if let Some(last) = self
                     .feed
@@ -881,6 +887,7 @@ impl App {
             }
             AgentUpdate::ToolDone { name, ok, summary } => {
                 self.is_streaming_reply = false;
+                let elapsed = self.step_started_at.take().map(|t| t.elapsed().as_secs_f64());
                 let new_status = if ok {
                     StepStatus::Success
                 } else {
@@ -899,11 +906,13 @@ impl App {
                     {
                         step.status = new_status;
                         step.detail = summary;
+                        step.duration_secs = elapsed;
                     } else {
                         last.steps.push(ToolStep {
                             name,
                             status: new_status,
                             detail: summary,
+                            duration_secs: elapsed,
                         });
                     }
                     self.scroll_from_bottom = 0;
@@ -1015,12 +1024,14 @@ impl App {
             AgentUpdate::Cancelled => {
                 self.is_streaming_reply = false;
                 self.pending_confirm = None;
+                self.step_started_at = None;
                 self.push_feed(FeedKind::Info, "Cancelled by user", None);
             }
             AgentUpdate::Finished => {
                 self.is_busy = false;
                 self.is_streaming_reply = false;
                 self.task_started_at = None;
+                self.step_started_at = None;
                 self.cancel_tx = None;
                 self.pending_confirm = None;
                 self.progress = 0.0;

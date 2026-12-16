@@ -273,6 +273,12 @@ fn render_feed(f: &mut Frame, area: Rect, app: &App) {
                             }),
                         ));
                     }
+                    if let Some(secs) = step.duration_secs {
+                        spans.push(Span::styled(
+                            format!("  ({secs:.1}s)"),
+                            Style::default().fg(TEXT_MUTED),
+                        ));
+                    }
                     lines.push(Line::from(spans));
                 }
             }
