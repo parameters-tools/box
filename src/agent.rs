@@ -137,6 +137,10 @@ pub enum AgentUpdate {
         reason: String,
         logs: String,
     },
+    WatchEnded {
+        container: String,
+        reason: String,
+    },
     AssistantReply(String),
     HistoryUpdated(Vec<Value>),
     Error(String),

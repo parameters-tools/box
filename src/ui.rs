@@ -212,12 +212,6 @@ fn render_feed(f: &mut Frame, area: Rect, app: &App) {
                     Span::styled(entry.title.clone(), Style::default().fg(TEXT_PRIMARY)),
                 ]));
             }
-            FeedKind::Tool => {
-                lines.push(Line::from(vec![
-                    Span::styled(" ● ", Style::default().fg(ACCENT)),
-                    Span::styled(entry.title.clone(), Style::default().fg(ACCENT_SOFT)),
-                ]));
-            }
             FeedKind::StepTree => {
                 let count = entry.steps.len();
                 lines.push(Line::from(vec![

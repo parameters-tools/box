@@ -56,7 +56,6 @@ pub struct ToolStep {
 pub enum FeedKind {
     UserPrompt,
     Info,
-    Tool,
     StepTree,
     Success,
     Error,
@@ -732,7 +731,11 @@ impl App {
                                     alerted = false;
                                 }
                             }
-                            Err(_) => {
+                            Err(err) => {
+                                let _ = tx.send(AgentUpdate::WatchEnded {
+                                    container: container.clone(),
+                                    reason: err,
+                                });
                                 break;
                             }
                         }
@@ -900,6 +903,20 @@ impl App {
                         "Watch alert: container `{container}` triggered an alert ({reason}).\n\nRecent logs:\n```\n{logs}\n```\n\nDiagnose what happened and report or fix if needed."
                     );
                     self.start_agent(prompt);
+                }
+            }
+            AgentUpdate::WatchEnded { container, reason } => {
+                if self
+                    .watch_state
+                    .as_ref()
+                    .is_some_and(|w| w.container == container)
+                {
+                    self.watch_state = None;
+                    self.push_feed(
+                        FeedKind::Info,
+                        format!("Stopped watching {container}"),
+                        Some(reason),
+                    );
                 }
             }
             AgentUpdate::AssistantReply(text) => {
