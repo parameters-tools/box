@@ -1,7 +1,9 @@
+use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use tokio::sync::{mpsc, oneshot};
+use std::sync::Arc;
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TokenUsage {
@@ -281,7 +283,145 @@ pub async fn run_agent_task(
             return;
         }
 
-        for tc in tool_calls {
+        // Partition turn tool_calls: run `spawn_subagent` calls concurrently (up to 3 at a time),
+        // and run regular tools sequentially.
+        let mut sub_batch: Vec<(usize, Value)> = Vec::new();
+        let mut seq_calls: Vec<(usize, Value)> = Vec::new();
+        for (idx, tc) in tool_calls.into_iter().enumerate() {
+            let name = tc
+                .pointer("/function/name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("");
+            if name == "spawn_subagent" {
+                sub_batch.push((idx, tc));
+            } else {
+                seq_calls.push((idx, tc));
+            }
+        }
+
+        let mut indexed_results: Vec<(usize, Value)> = Vec::new();
+
+        if !sub_batch.is_empty() {
+            let sem = Arc::new(Semaphore::new(3));
+            let _ = tx.send(AgentUpdate::Status(
+                format!("Running {} subagent(s) in parallel…", sub_batch.len()),
+                progress,
+            ));
+
+            let futs = sub_batch.into_iter().map(|(idx, tc)| {
+                let sem = Arc::clone(&sem);
+                let client = client.clone();
+                let config = config.clone();
+                let workspace = workspace.clone();
+                let tx = tx.clone();
+
+                async move {
+                    let _permit = sem.acquire_owned().await;
+                    let fn_obj = tc.get("function").unwrap_or(&Value::Null);
+                    let raw_args = fn_obj.get("arguments").cloned().unwrap_or(json!({}));
+                    let args = match raw_args {
+                        Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or(json!({})),
+                        other => other,
+                    };
+
+                    let role = args
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("worker")
+                        .trim()
+                        .to_string();
+                    let task = args
+                        .get("task")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let read_only = args
+                        .get("read_only")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+
+                    let step_name = format!("subagent[{role}]");
+                    let sub_ws = match args.get("subdir").and_then(|v| v.as_str()) {
+                        Some(rel) if !rel.trim().is_empty() => {
+                            match resolve_safe_subdir(&workspace, rel.trim()) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    let _ = tx.send(AgentUpdate::ToolStart {
+                                        name: step_name.clone(),
+                                        detail: e.clone(),
+                                    });
+                                    let _ = tx.send(AgentUpdate::ToolDone {
+                                        name: step_name,
+                                        ok: false,
+                                        summary: e.clone(),
+                                    });
+                                    let mut tool_msg = json!({ "role": "tool", "content": e });
+                                    if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
+                                        tool_msg["tool_call_id"] = json!(id);
+                                    }
+                                    if config.provider == LlmProvider::Ollama {
+                                        tool_msg["name"] = json!("spawn_subagent");
+                                    }
+                                    return (idx, tool_msg);
+                                }
+                            }
+                        }
+                        _ => workspace.clone(),
+                    };
+
+                    let preview: String = task.chars().take(48).collect();
+                    let _ = tx.send(AgentUpdate::ToolStart {
+                        name: step_name.clone(),
+                        detail: preview,
+                    });
+
+                    let sub_mode = if read_only || permission_mode == PermissionMode::Plan {
+                        PermissionMode::Plan
+                    } else {
+                        PermissionMode::Auto
+                    };
+
+                    let (ok, summary, report) =
+                        match run_subagent_task(&client, &config, sub_ws, &role, &task, sub_mode)
+                            .await
+                        {
+                            Ok(rep) => (true, format!("{role} completed"), rep),
+                            Err(e) => (false, format!("{role} failed: {e}"), e),
+                        };
+
+                    let _ = tx.send(AgentUpdate::ToolDone {
+                        name: step_name,
+                        ok,
+                        summary,
+                    });
+
+                    let mut tool_msg = json!({
+                        "role": "tool",
+                        "content": report,
+                    });
+                    if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
+                        tool_msg["tool_call_id"] = json!(id);
+                    }
+                    if config.provider == LlmProvider::Ollama {
+                        tool_msg["name"] = json!("spawn_subagent");
+                    }
+                    (idx, tool_msg)
+                }
+            });
+
+            let batch_res = tokio::select! {
+                res = join_all(futs) => res,
+                _ = &mut cancel_rx => {
+                    let _ = tx.send(AgentUpdate::Cancelled);
+                    let _ = tx.send(AgentUpdate::Finished);
+                    return;
+                }
+            };
+            indexed_results.extend(batch_res);
+        }
+
+        for (idx, tc) in seq_calls {
             let fn_obj = tc.get("function").unwrap_or(&Value::Null);
             let name = fn_obj
                 .get("name")
@@ -296,102 +436,6 @@ pub async fn run_agent_task(
             };
 
             let detail = summarize_tool_args(&name, &args);
-
-            if name == "spawn_subagent" {
-                let role = args
-                    .get("role")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("worker")
-                    .trim()
-                    .to_string();
-                let task = args
-                    .get("task")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let read_only = args
-                    .get("read_only")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let sub_ws = match args.get("subdir").and_then(|v| v.as_str()) {
-                    Some(rel) if !rel.trim().is_empty() => match resolve_safe_subdir(&workspace, rel.trim()) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            let step_name = format!("subagent[{role}]");
-                            let _ = tx.send(AgentUpdate::ToolStart {
-                                name: step_name.clone(),
-                                detail: e.clone(),
-                            });
-                            let _ = tx.send(AgentUpdate::ToolDone {
-                                name: step_name,
-                                ok: false,
-                                summary: e.clone(),
-                            });
-                            let mut tool_msg = json!({ "role": "tool", "content": e });
-                            if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
-                                tool_msg["tool_call_id"] = json!(id);
-                            }
-                            if config.provider == LlmProvider::Ollama {
-                                tool_msg["name"] = json!(name);
-                            }
-                            messages.push(tool_msg);
-                            continue;
-                        }
-                    },
-                    _ => workspace.clone(),
-                };
-
-                let step_name = format!("subagent[{role}]");
-                let preview: String = task.chars().take(48).collect();
-                let _ = tx.send(AgentUpdate::ToolStart {
-                    name: step_name.clone(),
-                    detail: preview,
-                });
-                let _ = tx.send(AgentUpdate::Status(
-                    format!("Running {step_name}…"),
-                    progress,
-                ));
-
-                let sub_mode = if read_only || permission_mode == PermissionMode::Plan {
-                    PermissionMode::Plan
-                } else {
-                    PermissionMode::Auto
-                };
-
-                let sub_res = tokio::select! {
-                    r = run_subagent_task(&client, &config, sub_ws, &role, &task, sub_mode) => r,
-                    _ = &mut cancel_rx => {
-                        let _ = tx.send(AgentUpdate::Cancelled);
-                        let _ = tx.send(AgentUpdate::Finished);
-                        return;
-                    }
-                };
-
-                let (ok, summary, report) = match sub_res {
-                    Ok(rep) => (true, format!("{role} completed"), rep),
-                    Err(e) => (false, format!("{role} failed: {e}"), e),
-                };
-
-                let _ = tx.send(AgentUpdate::ToolDone {
-                    name: step_name,
-                    ok,
-                    summary,
-                });
-
-                let mut tool_msg = json!({
-                    "role": "tool",
-                    "content": report,
-                });
-                if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
-                    tool_msg["tool_call_id"] = json!(id);
-                }
-                if config.provider == LlmProvider::Ollama {
-                    tool_msg["name"] = json!(name);
-                }
-                messages.push(tool_msg);
-                continue;
-            }
 
             let is_mutating = matches!(
                 name.as_str(),
@@ -428,7 +472,7 @@ pub async fn run_agent_task(
                 if config.provider == LlmProvider::Ollama {
                     tool_msg["name"] = json!(name);
                 }
-                messages.push(tool_msg);
+                indexed_results.push((idx, tool_msg));
                 continue;
             }
 
@@ -512,7 +556,7 @@ pub async fn run_agent_task(
                     if config.provider == LlmProvider::Ollama {
                         tool_msg["name"] = json!(name);
                     }
-                    messages.push(tool_msg);
+                    indexed_results.push((idx, tool_msg));
                     continue;
                 }
             }
@@ -557,7 +601,12 @@ pub async fn run_agent_task(
             if config.provider == LlmProvider::Ollama {
                 tool_msg["name"] = json!(name);
             }
-            messages.push(tool_msg);
+            indexed_results.push((idx, tool_msg));
+        }
+
+        indexed_results.sort_by_key(|(idx, _)| *idx);
+        for (_, msg) in indexed_results {
+            messages.push(msg);
         }
     }
 
