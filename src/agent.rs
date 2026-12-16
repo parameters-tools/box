@@ -170,7 +170,7 @@ pub enum AgentUpdate {
 const SYSTEM_PROMPT: &str = "\
 You are BOX, a focused Docker deployment agent.
 Your job is to containerize, build, and test the user's project inside the active workspace.
-You have 12 focused tools:
+You have 17 focused tools:
 1. inspect_repo: inspect files and manifests in the workspace.
 2. read_file: read a specific file inside the workspace.
 3. write_dockerfile: write Dockerfile and optional .dockerignore.
@@ -183,6 +183,11 @@ You have 12 focused tools:
 10. docker_disk_usage: check Docker disk usage across images, containers, volumes, and build cache.
 11. docker_inspect: inspect a running or stopped container in detail (state, health, ports, networks, mounts, masked env vars, live stats, and logs).
 12. docker_watch: continuously watch a running container in the background and auto-alert on crash, restart, or unhealthy state.
+13. write_compose: write or update docker-compose.yml in the workspace.
+14. docker_compose_up: build and start multi-container stack (`docker compose up -d --build`).
+15. docker_compose_down: stop and remove multi-container stack (`docker compose down`).
+16. docker_exec: execute a command inside a running container (`docker exec`).
+17. docker_prune: reclaim disk space by pruning unused Docker images, containers, or build cache.
 
 Rules:
 - Strictly follow the user's actual request. Do NOT perform unrequested write, build, stop, or remove actions.
@@ -286,11 +291,16 @@ pub async fn run_agent_task(
             let is_mutating = matches!(
                 name.as_str(),
                 "write_dockerfile"
+                    | "write_compose"
                     | "docker_build"
                     | "docker_test"
                     | "docker_run"
                     | "docker_stop"
                     | "docker_remove"
+                    | "docker_compose_up"
+                    | "docker_compose_down"
+                    | "docker_exec"
+                    | "docker_prune"
             );
 
             // Enforce Plan (Read-Only) mode
@@ -318,8 +328,15 @@ pub async fn run_agent_task(
             }
 
             // Require explicit Yes/No confirmation in Ask mode (for any mutating tool)
-            // or in Auto mode for destructive `docker_remove`.
+            // or in Auto mode for destructive `docker_remove`, `docker_prune`, or `docker_compose_down -v`.
+            let destructive_compose_down = name == "docker_compose_down"
+                && args
+                    .get("volumes")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
             let needs_confirm = name == "docker_remove"
+                || name == "docker_prune"
+                || destructive_compose_down
                 || (permission_mode == PermissionMode::Ask && is_mutating);
 
             if needs_confirm {
@@ -332,6 +349,15 @@ pub async fn run_agent_task(
                     (
                         format!("Remove Docker {target_type}?"),
                         format!("Target: {target}"),
+                    )
+                } else if name == "docker_prune" {
+                    let scope = args
+                        .get("scope")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("images");
+                    (
+                        format!("Prune unused Docker {scope}?"),
+                        format!("Runs prune for scope: {scope}"),
                     )
                 } else {
                     (
@@ -507,10 +533,15 @@ fn summarize_tool_args(name: &str, args: &Value) -> String {
             let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
             format!("{kind} {target}")
         }
-        "docker_stop" | "docker_inspect" | "docker_watch" => args
+        "docker_stop" | "docker_inspect" | "docker_watch" | "docker_exec" => args
             .get("container")
             .and_then(|v| v.as_str())
             .unwrap_or("")
+            .to_string(),
+        "docker_prune" => args
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .unwrap_or("images")
             .to_string(),
         "docker_disk_usage" => {
             if args

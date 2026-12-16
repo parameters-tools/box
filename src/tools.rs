@@ -272,6 +272,97 @@ pub fn tool_definitions() -> Value {
                     "required": ["container"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "write_compose",
+                "description": "Write or update docker-compose.yml in the project directory for multi-container stacks.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "compose_yaml": {
+                            "type": "string",
+                            "description": "Full YAML contents of docker-compose.yml."
+                        }
+                    },
+                    "required": ["compose_yaml"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "docker_compose_up",
+                "description": "Build and start the multi-container stack with `docker compose up -d --build` in the project directory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "service": {
+                            "type": "string",
+                            "description": "Optional specific service name to start."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "docker_compose_down",
+                "description": "Stop and remove the multi-container stack with `docker compose down`.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "volumes": {
+                            "type": "boolean",
+                            "description": "Also remove named volumes (-v). Defaults to false."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "docker_exec",
+                "description": "Execute a command inside a running Docker container (`docker exec <container> <command...>`).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "container": {
+                            "type": "string",
+                            "description": "Running container name or ID."
+                        },
+                        "command": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Command and arguments to run inside the container, e.g. [\"sh\", \"-c\", \"ls -la /app\"]."
+                        }
+                    },
+                    "required": ["container", "command"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "docker_prune",
+                "description": "Reclaim disk space by pruning unused Docker resources (`images`, `containers`, `builder`, or `all`).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "scope": {
+                            "type": "string",
+                            "enum": ["images", "containers", "builder", "all"],
+                            "description": "Which unused resources to prune (default: images)."
+                        }
+                    },
+                    "required": []
+                }
+            }
         }
     ])
 }
@@ -402,6 +493,44 @@ pub async fn execute_tool(workspace: &Path, name: &str, args: &Value) -> ToolOut
                     body: e,
                 },
             }
+        }
+        "write_compose" => {
+            let yaml = args
+                .get("compose_yaml")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            tool_write_compose(workspace, yaml)
+        }
+        "docker_compose_up" => {
+            let service = args.get("service").and_then(|v| v.as_str());
+            tool_docker_compose_up(workspace, service).await
+        }
+        "docker_compose_down" => {
+            let volumes = args
+                .get("volumes")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            tool_docker_compose_down(workspace, volumes).await
+        }
+        "docker_exec" => {
+            let container = args.get("container").and_then(|v| v.as_str()).unwrap_or("");
+            let cmd: Vec<String> = args
+                .get("command")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            tool_docker_exec(container, &cmd).await
+        }
+        "docker_prune" => {
+            let scope = args
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .unwrap_or("images");
+            tool_docker_prune(scope).await
         }
         _ => ToolOutput {
             ok: false,
@@ -1507,6 +1636,211 @@ pub async fn fetch_container_logs(container: &str, tail: u32) -> String {
         .unwrap_or_else(|| "(no logs)".to_string())
 }
 
+fn tool_write_compose(workspace: &Path, compose_yaml: &str) -> ToolOutput {
+    if compose_yaml.trim().is_empty() {
+        return ToolOutput {
+            ok: false,
+            summary: "Empty docker-compose.yml rejected".to_string(),
+            body: "compose_yaml cannot be empty.".to_string(),
+        };
+    }
+    let path = workspace.join("docker-compose.yml");
+    match std::fs::write(&path, compose_yaml) {
+        Ok(()) => {
+            let msg = format!("Wrote docker-compose.yml ({} lines)", compose_yaml.lines().count());
+            ToolOutput {
+                ok: true,
+                summary: msg.clone(),
+                body: msg,
+            }
+        }
+        Err(e) => ToolOutput {
+            ok: false,
+            summary: "Failed to write docker-compose.yml".to_string(),
+            body: e.to_string(),
+        },
+    }
+}
+
+async fn tool_docker_compose_up(workspace: &Path, service: Option<&str>) -> ToolOutput {
+    let mut cmd = Command::new("docker");
+    cmd.args(["compose", "up", "-d", "--build"])
+        .current_dir(workspace);
+    if let Some(s) = service.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg(s);
+    }
+
+    let out = match cmd.output().await {
+        Ok(o) => o,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Failed to run docker compose up".to_string(),
+                body: e.to_string(),
+            };
+        }
+    };
+
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+
+    if !out.status.success() {
+        return ToolOutput {
+            ok: false,
+            summary: format!("docker compose up failed ({})", out.status),
+            body: text,
+        };
+    }
+
+    let ps = Command::new("docker")
+        .args(["compose", "ps"])
+        .current_dir(workspace)
+        .output()
+        .await
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    ToolOutput {
+        ok: true,
+        summary: "Started Compose stack".to_string(),
+        body: if ps.is_empty() {
+            text
+        } else {
+            format!("{text}\n\nServices:\n{ps}")
+        },
+    }
+}
+
+async fn tool_docker_compose_down(workspace: &Path, volumes: bool) -> ToolOutput {
+    let mut cmd = Command::new("docker");
+    cmd.args(["compose", "down"]).current_dir(workspace);
+    if volumes {
+        cmd.arg("-v");
+    }
+
+    match cmd.output().await {
+        Ok(out) => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .trim()
+            .to_string();
+            let ok = out.status.success();
+            ToolOutput {
+                ok,
+                summary: if ok {
+                    "Stopped Compose stack".to_string()
+                } else {
+                    format!("docker compose down failed ({})", out.status)
+                },
+                body: text,
+            }
+        }
+        Err(e) => ToolOutput {
+            ok: false,
+            summary: "Failed to run docker compose down".to_string(),
+            body: e.to_string(),
+        },
+    }
+}
+
+async fn tool_docker_exec(container: &str, cmd_args: &[String]) -> ToolOutput {
+    let container = container.trim();
+    if container.is_empty() || cmd_args.is_empty() {
+        return ToolOutput {
+            ok: false,
+            summary: "Missing container or command".to_string(),
+            body: "Provide both container and a non-empty command array.".to_string(),
+        };
+    }
+
+    let mut cmd = Command::new("docker");
+    cmd.arg("exec").arg(container);
+    for a in cmd_args {
+        cmd.arg(a);
+    }
+
+    match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
+        Ok(Ok(out)) => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .trim()
+            .to_string();
+            let ok = out.status.success();
+            ToolOutput {
+                ok,
+                summary: if ok {
+                    format!("Executed in {container} (exit 0)")
+                } else {
+                    format!("Exec in {container} failed ({})", out.status)
+                },
+                body: if text.is_empty() {
+                    "(no output)".to_string()
+                } else {
+                    text
+                },
+            }
+        }
+        Ok(Err(e)) => ToolOutput {
+            ok: false,
+            summary: format!("Failed to exec in {container}"),
+            body: e.to_string(),
+        },
+        Err(_) => ToolOutput {
+            ok: false,
+            summary: format!("docker exec in {container} timed out after 20s"),
+            body: "Command exceeded 20s timeout.".to_string(),
+        },
+    }
+}
+
+async fn tool_docker_prune(scope: &str) -> ToolOutput {
+    let args: Vec<&str> = match scope {
+        "containers" => vec!["container", "prune", "-f"],
+        "builder" => vec!["builder", "prune", "-f"],
+        "all" => vec!["system", "prune", "-f"],
+        _ => vec!["image", "prune", "-f"],
+    };
+
+    match Command::new("docker").args(&args).output().await {
+        Ok(out) => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .trim()
+            .to_string();
+            let ok = out.status.success();
+            ToolOutput {
+                ok,
+                summary: if ok {
+                    format!("Pruned unused Docker {scope}")
+                } else {
+                    format!("docker prune ({scope}) failed")
+                },
+                body: text,
+            }
+        }
+        Err(e) => ToolOutput {
+            ok: false,
+            summary: "Failed to run docker prune".to_string(),
+            body: e.to_string(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1520,9 +1854,9 @@ mod tests {
     }
 
     #[test]
-    fn tool_definitions_has_twelve_tools() {
+    fn tool_definitions_has_seventeen_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.as_array().unwrap().len(), 12);
+        assert_eq!(defs.as_array().unwrap().len(), 17);
     }
 
     #[test]
