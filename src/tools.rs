@@ -15,9 +15,14 @@ pub fn check_docker_daemon() -> bool {
         .unwrap_or(false)
 }
 
-/// JSON schemas for BOX's 5 focused deployment tools (Ollama / OpenAI tool-calling format).
+/// JSON schemas for BOX's focused deployment tools (Ollama / OpenAI tool-calling format).
 pub fn tool_definitions() -> Value {
-    json!([
+    tool_definitions_filtered(true)
+}
+
+/// Tool definitions with optional inclusion of `spawn_subagent` (excluded inside subagents to prevent recursion).
+pub fn tool_definitions_filtered(include_subagent: bool) -> Value {
+    let mut list = json!([
         {
             "type": "function",
             "function": {
@@ -365,6 +370,43 @@ pub fn tool_definitions() -> Value {
             }
         }
     ])
+    .as_array()
+    .cloned()
+    .unwrap_or_default();
+
+    if include_subagent {
+        list.push(json!({
+            "type": "function",
+            "function": {
+                "name": "spawn_subagent",
+                "description": "Delegate a focused task to an isolated subagent (e.g. auditing a directory, debugging container logs, or containerizing a subdirectory). Returns the subagent's final report.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "role": {
+                            "type": "string",
+                            "description": "Short role name for the subagent, e.g. 'watcher', 'auditor', 'api-builder'."
+                        },
+                        "task": {
+                            "type": "string",
+                            "description": "Clear task description and what to return."
+                        },
+                        "subdir": {
+                            "type": "string",
+                            "description": "Optional relative subdirectory inside the workspace to scope the subagent."
+                        },
+                        "read_only": {
+                            "type": "boolean",
+                            "description": "Run the subagent in read-only Plan mode (default false)."
+                        }
+                    },
+                    "required": ["role", "task"]
+                }
+            }
+        }));
+    }
+
+    Value::Array(list)
 }
 
 #[derive(Debug, Clone)]
@@ -538,6 +580,14 @@ pub async fn execute_tool(workspace: &Path, name: &str, args: &Value) -> ToolOut
             body: format!("Tool '{name}' is not supported."),
         },
     }
+}
+
+pub fn resolve_safe_subdir(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
+    let p = resolve_safe_path(workspace, rel)?;
+    if !p.is_dir() {
+        return Err(format!("Subdirectory does not exist: {}", p.display()));
+    }
+    Ok(p)
 }
 
 fn resolve_safe_path(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
@@ -1854,9 +1904,11 @@ mod tests {
     }
 
     #[test]
-    fn tool_definitions_has_seventeen_tools() {
+    fn tool_definitions_has_eighteen_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.as_array().unwrap().len(), 17);
+        assert_eq!(defs.as_array().unwrap().len(), 18);
+        let sub = tool_definitions_filtered(false);
+        assert_eq!(sub.as_array().unwrap().len(), 17);
     }
 
     #[test]

@@ -12,7 +12,9 @@ pub struct TokenUsage {
 
 use crate::app::PermissionMode;
 use crate::config::{SavedConfig, load_saved_config};
-use crate::tools::{WatchSnapshot, execute_tool, tool_definitions};
+use crate::tools::{
+    WatchSnapshot, execute_tool, resolve_safe_subdir, tool_definitions, tool_definitions_filtered,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmProvider {
@@ -194,6 +196,7 @@ You have 17 focused tools:
 15. docker_compose_down: stop and remove multi-container stack (`docker compose down`).
 16. docker_exec: execute a command inside a running container (`docker exec`).
 17. docker_prune: reclaim disk space by pruning unused Docker images, containers, or build cache.
+18. spawn_subagent: delegate a focused task (e.g. auditing a subdirectory, debugging logs, or containerizing one service) to an isolated subagent and receive its concise report.
 
 Rules:
 - Strictly follow the user's actual request. Do NOT perform unrequested write, build, stop, or remove actions.
@@ -293,6 +296,102 @@ pub async fn run_agent_task(
             };
 
             let detail = summarize_tool_args(&name, &args);
+
+            if name == "spawn_subagent" {
+                let role = args
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("worker")
+                    .trim()
+                    .to_string();
+                let task = args
+                    .get("task")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let read_only = args
+                    .get("read_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let sub_ws = match args.get("subdir").and_then(|v| v.as_str()) {
+                    Some(rel) if !rel.trim().is_empty() => match resolve_safe_subdir(&workspace, rel.trim()) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let step_name = format!("subagent[{role}]");
+                            let _ = tx.send(AgentUpdate::ToolStart {
+                                name: step_name.clone(),
+                                detail: e.clone(),
+                            });
+                            let _ = tx.send(AgentUpdate::ToolDone {
+                                name: step_name,
+                                ok: false,
+                                summary: e.clone(),
+                            });
+                            let mut tool_msg = json!({ "role": "tool", "content": e });
+                            if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
+                                tool_msg["tool_call_id"] = json!(id);
+                            }
+                            if config.provider == LlmProvider::Ollama {
+                                tool_msg["name"] = json!(name);
+                            }
+                            messages.push(tool_msg);
+                            continue;
+                        }
+                    },
+                    _ => workspace.clone(),
+                };
+
+                let step_name = format!("subagent[{role}]");
+                let preview: String = task.chars().take(48).collect();
+                let _ = tx.send(AgentUpdate::ToolStart {
+                    name: step_name.clone(),
+                    detail: preview,
+                });
+                let _ = tx.send(AgentUpdate::Status(
+                    format!("Running {step_name}…"),
+                    progress,
+                ));
+
+                let sub_mode = if read_only || permission_mode == PermissionMode::Plan {
+                    PermissionMode::Plan
+                } else {
+                    PermissionMode::Auto
+                };
+
+                let sub_res = tokio::select! {
+                    r = run_subagent_task(&client, &config, sub_ws, &role, &task, sub_mode) => r,
+                    _ = &mut cancel_rx => {
+                        let _ = tx.send(AgentUpdate::Cancelled);
+                        let _ = tx.send(AgentUpdate::Finished);
+                        return;
+                    }
+                };
+
+                let (ok, summary, report) = match sub_res {
+                    Ok(rep) => (true, format!("{role} completed"), rep),
+                    Err(e) => (false, format!("{role} failed: {e}"), e),
+                };
+
+                let _ = tx.send(AgentUpdate::ToolDone {
+                    name: step_name,
+                    ok,
+                    summary,
+                });
+
+                let mut tool_msg = json!({
+                    "role": "tool",
+                    "content": report,
+                });
+                if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
+                    tool_msg["tool_call_id"] = json!(id);
+                }
+                if config.provider == LlmProvider::Ollama {
+                    tool_msg["name"] = json!(name);
+                }
+                messages.push(tool_msg);
+                continue;
+            }
 
             let is_mutating = matches!(
                 name.as_str(),
@@ -466,6 +565,190 @@ pub async fn run_agent_task(
         "Reached maximum agent steps (10) without finishing.".to_string(),
     ));
     let _ = tx.send(AgentUpdate::Finished);
+}
+
+/// Run an isolated subagent loop (no recursive `spawn_subagent`, max 6 steps).
+pub async fn run_subagent_task(
+    client: &reqwest::Client,
+    config: &AgentConfig,
+    workspace: PathBuf,
+    role: &str,
+    task: &str,
+    mode: PermissionMode,
+) -> Result<String, String> {
+    let sys = format!(
+        "You are a focused BOX subagent with role `{role}`. \
+         Complete ONLY the assigned task inside `{}` and return a crisp, factual report for the Master Agent.{}",
+        workspace.display(),
+        if mode == PermissionMode::Plan {
+            " You are in READ-ONLY mode: only use inspect_repo, read_file, docker_list, docker_inspect, docker_disk_usage."
+        } else {
+            ""
+        }
+    );
+
+    let mut messages = vec![
+        json!({ "role": "system", "content": sys }),
+        json!({ "role": "user", "content": task }),
+    ];
+    let tools = tool_definitions_filtered(false);
+    let (quiet_tx, _quiet_rx) = mpsc::unbounded_channel();
+
+    for _ in 0..6 {
+        let assistant_msg = call_llm(client, config, &messages, &tools, &quiet_tx).await?;
+        let tool_calls = assistant_msg
+            .get("tool_calls")
+            .and_then(|tc| tc.as_array())
+            .cloned()
+            .unwrap_or_default();
+        messages.push(assistant_msg.clone());
+
+        if tool_calls.is_empty() {
+            return Ok(extract_assistant_text(&assistant_msg));
+        }
+
+        for tc in tool_calls {
+            let fn_obj = tc.get("function").unwrap_or(&Value::Null);
+            let name = fn_obj
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let raw_args = fn_obj.get("arguments").cloned().unwrap_or(json!({}));
+            let args = match raw_args {
+                Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or(json!({})),
+                other => other,
+            };
+
+            let is_mutating = matches!(
+                name.as_str(),
+                "write_dockerfile"
+                    | "write_compose"
+                    | "docker_build"
+                    | "docker_test"
+                    | "docker_run"
+                    | "docker_stop"
+                    | "docker_remove"
+                    | "docker_compose_up"
+                    | "docker_compose_down"
+                    | "docker_exec"
+                    | "docker_prune"
+            );
+
+            let out_body = if mode == PermissionMode::Plan && is_mutating {
+                format!("Blocked `{name}` in read-only subagent.")
+            } else {
+                execute_tool(&workspace, &name, &args).await.body
+            };
+
+            let mut tool_msg = json!({
+                "role": "tool",
+                "content": out_body,
+            });
+            if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
+                tool_msg["tool_call_id"] = json!(id);
+            }
+            if config.provider == LlmProvider::Ollama {
+                tool_msg["name"] = json!(name);
+            }
+            messages.push(tool_msg);
+        }
+    }
+
+    Err("Subagent reached max steps (6)".to_string())
+}
+
+/// Dedicated Watch Subagent: inspects a failing container in isolation and hands a clean
+/// incident report to the Master Agent.
+pub async fn run_watch_subagent_and_report(
+    config: AgentConfig,
+    workspace: PathBuf,
+    prior_master_history: Vec<Value>,
+    mode: PermissionMode,
+    container: String,
+    reason: String,
+    logs: String,
+    tx: mpsc::UnboundedSender<AgentUpdate>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    let step_name = "subagent[watcher]".to_string();
+    let _ = tx.send(AgentUpdate::ToolStart {
+        name: step_name.clone(),
+        detail: format!("Diagnosing {container} ({reason})"),
+    });
+    let _ = tx.send(AgentUpdate::Status(
+        format!("Watch subagent diagnosing {container}…"),
+        0.3,
+    ));
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(AgentUpdate::ToolDone {
+                name: step_name,
+                ok: false,
+                summary: format!("HTTP error: {e}"),
+            });
+            let _ = tx.send(AgentUpdate::Finished);
+            return;
+        }
+    };
+
+    let watch_task = format!(
+        "Container `{container}` triggered a watch alert: {reason}.\n\n\
+         Recent logs:\n```\n{logs}\n```\n\n\
+         Inspect the container (using `docker_inspect`) and relevant project files if needed, \
+         then return a concise Incident Report with:\n\
+         1) Root Cause\n\
+         2) Key Evidence\n\
+         3) Recommended Fix for the Master Agent."
+    );
+
+    let sub_res = tokio::select! {
+        r = run_subagent_task(&client, &config, workspace.clone(), "watcher", &watch_task, PermissionMode::Plan) => r,
+        _ = &mut cancel_rx => {
+            let _ = tx.send(AgentUpdate::Cancelled);
+            let _ = tx.send(AgentUpdate::Finished);
+            return;
+        }
+    };
+
+    let incident_report = match sub_res {
+        Ok(rep) => {
+            let _ = tx.send(AgentUpdate::ToolDone {
+                name: step_name,
+                ok: true,
+                summary: format!("Incident report ready for {container}"),
+            });
+            rep
+        }
+        Err(e) => {
+            let _ = tx.send(AgentUpdate::ToolDone {
+                name: step_name,
+                ok: false,
+                summary: format!("Watcher error: {e}"),
+            });
+            format!("Watcher subagent failed ({e}). Raw reason: {reason}")
+        }
+    };
+
+    let master_goal = format!(
+        "Watch Subagent Incident Report for `{container}`:\n\n{incident_report}\n\n\
+         Review this report and take appropriate action (or advise the user)."
+    );
+    run_agent_task(
+        config,
+        workspace,
+        prior_master_history,
+        master_goal,
+        mode,
+        tx,
+        cancel_rx,
+    )
+    .await;
 }
 
 pub async fn run_compact_task(

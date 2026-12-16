@@ -6,6 +6,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::{
     AgentConfig, AgentUpdate, TokenUsage, list_ollama_models, run_agent_task, run_compact_task,
+    run_watch_subagent_and_report,
 };
 use crate::commands::matching_commands;
 use crate::config::{ALL_PRESETS, ProviderPreset, SavedConfig, save_config};
@@ -1053,10 +1054,24 @@ impl App {
                     None,
                 );
                 if !self.is_busy {
-                    let prompt = format!(
-                        "Watch alert: container `{container}` triggered an alert ({reason}).\n\nRecent logs:\n```\n{logs}\n```\n\nDiagnose what happened and report or fix if needed."
-                    );
-                    self.start_agent(prompt);
+                    let (cancel_tx, cancel_rx) = oneshot::channel();
+                    self.cancel_tx = Some(cancel_tx);
+                    self.is_busy = true;
+                    self.status_label = format!("Watch subagent diagnosing {container}…");
+                    self.task_started_at = Some(Instant::now());
+
+                    let config = self.agent_config.clone();
+                    let ws = self.workspace.clone();
+                    let prior = self.chat_history.clone();
+                    let mode = self.permission_mode;
+                    let tx = self.event_tx.clone();
+
+                    tokio::spawn(async move {
+                        run_watch_subagent_and_report(
+                            config, ws, prior, mode, container, reason, logs, tx, cancel_rx,
+                        )
+                        .await;
+                    });
                 }
             }
             AgentUpdate::WatchEnded { container, reason } => {
