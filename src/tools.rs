@@ -368,6 +368,77 @@ pub fn tool_definitions_filtered(include_subagent: bool) -> Value {
                     "required": []
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "docker_compose_logs",
+                "description": "Tail logs across all services (or a specific service) in the project's Docker Compose stack.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "service": {
+                            "type": "string",
+                            "description": "Optional specific Compose service name."
+                        },
+                        "tail": {
+                            "type": "integer",
+                            "description": "Number of log lines per service (default 50)."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "write_project_file",
+                "description": "Write or update a file inside the project workspace (e.g. nginx.conf, entrypoint.sh, .env.example, or app config). Blocks path traversal.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Relative path inside the project workspace."
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Full file contents to write."
+                        }
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "check_host_port",
+                "description": "Check if a TCP port on localhost (127.0.0.1) is free or already in use before starting a container.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "port": {
+                            "type": "integer",
+                            "description": "Host port number (1-65535) to check."
+                        }
+                    },
+                    "required": ["port"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "docker_network_volume_list",
+                "description": "List Docker networks (`docker network ls`) and volumes (`docker volume ls`).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }
+            }
         }
     ])
     .as_array()
@@ -574,6 +645,21 @@ pub async fn execute_tool(workspace: &Path, name: &str, args: &Value) -> ToolOut
                 .unwrap_or("images");
             tool_docker_prune(scope).await
         }
+        "docker_compose_logs" => {
+            let service = args.get("service").and_then(|v| v.as_str());
+            let tail = args.get("tail").and_then(|v| v.as_u64()).unwrap_or(50).min(300) as u32;
+            tool_docker_compose_logs(workspace, service, tail).await
+        }
+        "write_project_file" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            tool_write_project_file(workspace, rel, content)
+        }
+        "check_host_port" => {
+            let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            tool_check_host_port(port)
+        }
+        "docker_network_volume_list" => tool_docker_network_volume_list().await,
         _ => ToolOutput {
             ok: false,
             summary: format!("Unknown tool: {name}"),
@@ -1891,6 +1977,168 @@ async fn tool_docker_prune(scope: &str) -> ToolOutput {
     }
 }
 
+async fn tool_docker_compose_logs(
+    workspace: &Path,
+    service: Option<&str>,
+    tail: u32,
+) -> ToolOutput {
+    let tail_str = tail.to_string();
+    let mut cmd = Command::new("docker");
+    cmd.args(["compose", "logs", "--no-color", "--tail", &tail_str])
+        .current_dir(workspace);
+    if let Some(s) = service.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg(s);
+    }
+
+    match cmd.output().await {
+        Ok(out) => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .trim()
+            .to_string();
+            let ok = out.status.success();
+            ToolOutput {
+                ok,
+                summary: if ok {
+                    format!(
+                        "Fetched Compose logs{}",
+                        service
+                            .map(|s| format!(" ({s})"))
+                            .unwrap_or_default()
+                    )
+                } else {
+                    format!("docker compose logs failed ({})", out.status)
+                },
+                body: if text.is_empty() {
+                    "(no logs)".to_string()
+                } else {
+                    text
+                },
+            }
+        }
+        Err(e) => ToolOutput {
+            ok: false,
+            summary: "Failed to run docker compose logs".to_string(),
+            body: e.to_string(),
+        },
+    }
+}
+
+fn tool_write_project_file(workspace: &Path, rel: &str, content: &str) -> ToolOutput {
+    let rel = rel.trim();
+    if rel.is_empty() {
+        return ToolOutput {
+            ok: false,
+            summary: "Missing file path".to_string(),
+            body: "Provide a relative file path inside the workspace.".to_string(),
+        };
+    }
+    if rel == ".git" || rel.starts_with(".git/") {
+        return ToolOutput {
+            ok: false,
+            summary: format!("Blocked write to {rel}"),
+            body: "Writing inside .git is not allowed.".to_string(),
+        };
+    }
+
+    let path = match resolve_safe_path(workspace, rel) {
+        Ok(p) => p,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: format!("Blocked write_project_file({rel})"),
+                body: e,
+            };
+        }
+    };
+
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return ToolOutput {
+                ok: false,
+                summary: format!("Failed to create parent dir for {rel}"),
+                body: e.to_string(),
+            };
+        }
+    }
+
+    match std::fs::write(&path, content) {
+        Ok(()) => {
+            let msg = format!("Wrote {rel} ({} lines)", content.lines().count());
+            ToolOutput {
+                ok: true,
+                summary: msg.clone(),
+                body: msg,
+            }
+        }
+        Err(e) => ToolOutput {
+            ok: false,
+            summary: format!("Failed to write {rel}"),
+            body: e.to_string(),
+        },
+    }
+}
+
+fn tool_check_host_port(port: u16) -> ToolOutput {
+    if port == 0 {
+        return ToolOutput {
+            ok: false,
+            summary: "Invalid port 0".to_string(),
+            body: "Provide a port between 1 and 65535.".to_string(),
+        };
+    }
+    match std::net::TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => {
+            drop(listener);
+            ToolOutput {
+                ok: true,
+                summary: format!("Port {port} is available"),
+                body: format!("127.0.0.1:{port} is free and ready to bind."),
+            }
+        }
+        Err(e) => ToolOutput {
+            ok: true,
+            summary: format!("Port {port} is already in use"),
+            body: format!("127.0.0.1:{port} could not be bound ({e})."),
+        },
+    }
+}
+
+async fn tool_docker_network_volume_list() -> ToolOutput {
+    let nets = Command::new("docker")
+        .args(["network", "ls", "--format", "{{.Name}}\t{{.Driver}}\t{{.Scope}}"])
+        .output()
+        .await;
+    let vols = Command::new("docker")
+        .args(["volume", "ls", "--format", "{{.Name}}\t{{.Driver}}"])
+        .output()
+        .await;
+
+    let net_str = nets
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "(none)".to_string());
+    let vol_str = vols
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "(none)".to_string());
+
+    ToolOutput {
+        ok: true,
+        summary: "Listed Docker networks and volumes".to_string(),
+        body: format!(
+            "Networks (Name | Driver | Scope):\n{net_str}\n\nVolumes (Name | Driver):\n{vol_str}"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1904,11 +2152,11 @@ mod tests {
     }
 
     #[test]
-    fn tool_definitions_has_eighteen_tools() {
+    fn tool_definitions_has_twentytwo_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.as_array().unwrap().len(), 18);
+        assert_eq!(defs.as_array().unwrap().len(), 22);
         let sub = tool_definitions_filtered(false);
-        assert_eq!(sub.as_array().unwrap().len(), 17);
+        assert_eq!(sub.as_array().unwrap().len(), 21);
     }
 
     #[test]

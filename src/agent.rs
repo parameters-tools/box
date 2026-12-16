@@ -180,7 +180,7 @@ pub enum AgentUpdate {
 const SYSTEM_PROMPT: &str = "\
 You are BOX, a focused Docker deployment agent.
 Your job is to containerize, build, and test the user's project inside the active workspace.
-You have 17 focused tools:
+You have 22 focused tools:
 1. inspect_repo: inspect files and manifests in the workspace.
 2. read_file: read a specific file inside the workspace.
 3. write_dockerfile: write Dockerfile and optional .dockerignore.
@@ -199,6 +199,10 @@ You have 17 focused tools:
 16. docker_exec: execute a command inside a running container (`docker exec`).
 17. docker_prune: reclaim disk space by pruning unused Docker images, containers, or build cache.
 18. spawn_subagent: delegate a focused task (e.g. auditing a subdirectory, debugging logs, or containerizing one service) to an isolated subagent and receive its concise report.
+19. docker_compose_logs: tail logs across services in the project's Compose stack.
+20. write_project_file: write or update a config/app file inside the workspace (e.g. nginx.conf, entrypoint.sh, .env.example).
+21. check_host_port: check if a localhost port is free or already in use.
+22. docker_network_volume_list: list Docker networks and volumes.
 
 Rules:
 - Strictly follow the user's actual request. Do NOT perform unrequested write, build, stop, or remove actions.
@@ -441,6 +445,7 @@ pub async fn run_agent_task(
                 name.as_str(),
                 "write_dockerfile"
                     | "write_compose"
+                    | "write_project_file"
                     | "docker_build"
                     | "docker_test"
                     | "docker_run"
@@ -673,6 +678,7 @@ pub async fn run_subagent_task(
                 name.as_str(),
                 "write_dockerfile"
                     | "write_compose"
+                    | "write_project_file"
                     | "docker_build"
                     | "docker_test"
                     | "docker_run"
@@ -938,10 +944,20 @@ fn extract_assistant_text(msg: &Value) -> String {
 
 fn summarize_tool_args(name: &str, args: &Value) -> String {
     match name {
-        "read_file" => args
+        "read_file" | "write_project_file" => args
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or("")
+            .to_string(),
+        "check_host_port" => args
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .map(|p| format!("port {p}"))
+            .unwrap_or_default(),
+        "docker_compose_logs" => args
+            .get("service")
+            .and_then(|v| v.as_str())
+            .unwrap_or("all")
             .to_string(),
         "docker_build" => args
             .get("tag")

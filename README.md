@@ -125,18 +125,22 @@ If `~/.config/box/config.json` is not present, BOX checks environment variables 
 
 ---
 
-## Focused Tools (18)
+## Focused Tools (22)
 
 | Tool | Access | Purpose |
 | :--- | :--- | :--- |
 | `inspect_repo` | Read-only | Lists workspace files and reads manifests (`Dockerfile`, `Cargo.toml`, `package.json`, `pyproject.toml`, `requirements.txt`, `go.mod`, `docker-compose.yml`) |
 | `read_file` | Read-only | Reads a workspace-relative file (blocks `..` path traversal) |
+| `check_host_port` | Read-only | Checks if a localhost port (`127.0.0.1:<port>`) is free or already in use |
 | `docker_list` | Read-only | Lists local Docker images (`docker images`) and containers (`docker ps -a`) |
 | `docker_inspect` | Read-only | Inspects container state, health, ports, networks, mounts, live stats, logs, and env vars (masks `*KEY*`, `*SECRET*`, `*TOKEN*`, `*PASS*`, `*AUTH*`) |
+| `docker_compose_logs` | Read-only | Tails logs across services in the project's Compose stack (`docker compose logs`) |
+| `docker_network_volume_list` | Read-only | Lists Docker networks (`docker network ls`) and volumes (`docker volume ls`) |
 | `docker_disk_usage` | Read-only | Reports Docker disk usage across images, containers, volumes, and build cache (`docker system df`) |
 | `docker_watch` | Read-only | Starts continuous background monitoring on a container |
 | `write_dockerfile` | Mutating | Writes or updates `Dockerfile` and `.dockerignore` |
 | `write_compose` | Mutating | Writes or updates `docker-compose.yml` |
+| `write_project_file` | Mutating | Writes or updates a config/app file inside the workspace (blocks `..` and `.git/`) |
 | `docker_build` | Mutating | Runs `docker build -t <tag> .` and returns build logs |
 | `docker_test` | Mutating | Runs an isolated `--rm` container smoke test (HTTP health probe or CLI command) |
 | `docker_run` | Mutating | Spawns a detached container (`docker run -d`) with port mapping, restart policy, and env vars |
