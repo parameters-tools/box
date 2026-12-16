@@ -7,7 +7,7 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, FeedKind};
+use crate::app::{App, FeedKind, StepStatus};
 use crate::commands::matching_commands;
 
 // Claude Code Orange / Terracotta palette (#DA7756 / #EBA07D) + dark neutral frame
@@ -37,12 +37,14 @@ pub fn render(f: &mut Frame, app: &App) {
     let wrapped_lines = count_wrapped_lines(&app.input, inner_width).clamp(1, 5) as u16;
     let input_height = wrapped_lines + 2;
     let header_height = if area.height >= 20 { 9 } else { 4 };
+    let watch_height = if app.watch_state.is_some() { 1 } else { 0 };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(header_height),
             Constraint::Min(4),
+            Constraint::Length(watch_height),
             Constraint::Length(1),
             Constraint::Length(input_height),
         ])
@@ -50,16 +52,27 @@ pub fn render(f: &mut Frame, app: &App) {
 
     render_header(f, chunks[0], app);
     render_feed(f, chunks[1], app);
-    render_status_bar(f, chunks[2], app);
-    render_input_bar(f, chunks[3], app);
+    if watch_height > 0 {
+        render_watch_bar(f, chunks[2], app);
+    }
+    render_status_bar(f, chunks[3], app);
+    render_input_bar(f, chunks[4], app);
 
     let ac_matches = matching_commands(&app.input);
+    let at_matches = app.matching_at_files();
     if !ac_matches.is_empty()
         && app.resume_picker.is_none()
         && app.pending_confirm.is_none()
         && !app.show_context_modal
     {
-        render_autocomplete(f, chunks[3], &ac_matches, app.autocomplete_idx);
+        render_autocomplete(f, chunks[4], &ac_matches, app.autocomplete_idx);
+    } else if let Some((_, files)) = at_matches {
+        if app.resume_picker.is_none()
+            && app.pending_confirm.is_none()
+            && !app.show_context_modal
+        {
+            render_at_autocomplete(f, chunks[4], &files, app.autocomplete_idx);
+        }
     }
 
     if let Some(picker) = &app.resume_picker {
@@ -104,12 +117,21 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
                     Style::default().fg(TEXT_MUTED),
                 ));
             } else if i == 4 {
+                let mode_color = match app.permission_mode {
+                    crate::app::PermissionMode::Auto => SUCCESS,
+                    crate::app::PermissionMode::Ask => ACCENT_SOFT,
+                    crate::app::PermissionMode::Plan => Color::Rgb(251, 191, 36),
+                };
                 spans.push(Span::styled(
                     format!(
-                        "   Docker: {}",
+                        "   Docker: {}   Mode: ",
                         if app.docker_ok { "connected" } else { "offline" }
                     ),
                     Style::default().fg(if app.docker_ok { SUCCESS } else { ERROR }),
+                ));
+                spans.push(Span::styled(
+                    app.permission_mode.label(),
+                    Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
                 ));
             }
             lines.push(Line::from(spans));
@@ -196,6 +218,54 @@ fn render_feed(f: &mut Frame, area: Rect, app: &App) {
                     Span::styled(entry.title.clone(), Style::default().fg(ACCENT_SOFT)),
                 ]));
             }
+            FeedKind::StepTree => {
+                let count = entry.steps.len();
+                lines.push(Line::from(vec![
+                    Span::styled(" ● ", Style::default().fg(ACCENT)),
+                    Span::styled(
+                        format!("Steps ({count})"),
+                        Style::default()
+                            .fg(TEXT_PRIMARY)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+
+                let spinner = app.current_spinner();
+                for (i, step) in entry.steps.iter().enumerate() {
+                    let is_last = i + 1 == count;
+                    let branch = if is_last { "   └─ " } else { "   ├─ " };
+                    let (icon, icon_color) = match step.status {
+                        StepStatus::Running => (spinner, ACCENT),
+                        StepStatus::Success => ("✓", SUCCESS),
+                        StepStatus::Failed => ("✗", ERROR),
+                    };
+
+                    let mut spans = vec![
+                        Span::styled(branch, Style::default().fg(BORDER_DIM)),
+                        Span::styled(
+                            format!("{icon} "),
+                            Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{:<18}", step.name),
+                            Style::default()
+                                .fg(ACCENT_SOFT)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if !step.detail.is_empty() {
+                        spans.push(Span::styled(
+                            step.detail.clone(),
+                            Style::default().fg(match step.status {
+                                StepStatus::Running => TEXT_MUTED,
+                                StepStatus::Success => TEXT_PRIMARY,
+                                StepStatus::Failed => ERROR,
+                            }),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
+                }
+            }
             FeedKind::Success => {
                 lines.push(Line::from(vec![
                     Span::styled(" ✓ ", Style::default().fg(SUCCESS)),
@@ -226,7 +296,59 @@ fn render_feed(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(para, area);
 }
 
+fn render_watch_bar(f: &mut Frame, area: Rect, app: &App) {
+    let Some(ws) = &app.watch_state else {
+        return;
+    };
+    let (status_color, detail) = if let Some(snap) = &ws.snapshot {
+        let color = if !snap.running || snap.health == "unhealthy" {
+            ERROR
+        } else {
+            SUCCESS
+        };
+        let health_part = if snap.health == "none" {
+            String::new()
+        } else {
+            format!(" ({})", snap.health)
+        };
+        (
+            color,
+            format!("{}{}  •  {}", snap.status, health_part, snap.stats),
+        )
+    } else {
+        (ACCENT_SOFT, "connecting...".to_string())
+    };
+
+    let line = Line::from(vec![
+        Span::styled(
+            " ◉ ",
+            Style::default()
+                .fg(status_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("Watching {}  ", ws.container),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(detail, Style::default().fg(status_color)),
+        Span::styled("  •  /unwatch", Style::default().fg(TEXT_MUTED)),
+    ]);
+    f.render_widget(Paragraph::new(line), area);
+}
+
 fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
+    let stats = crate::app::compute_context_stats(&app.chat_history, app.last_usage.as_ref());
+    let ctx_color = if stats.pct >= 90.0 {
+        ERROR
+    } else if stats.pct >= 70.0 {
+        Color::Rgb(251, 191, 36) // Amber warning
+    } else {
+        ACCENT_SOFT
+    };
+    let ctx_label = format!("ctx: {:.1}% ", stats.pct);
+
     if app.is_busy {
         let spinner = app.current_spinner();
         let elapsed = app.elapsed_secs();
@@ -243,13 +365,17 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("({elapsed:.1}s • Esc to cancel)"),
+                format!("({elapsed:.1}s • Esc to cancel)  "),
                 Style::default().fg(TEXT_MUTED),
+            ),
+            Span::styled(
+                ctx_label,
+                Style::default().fg(ctx_color).add_modifier(Modifier::BOLD),
             ),
         ]);
         f.render_widget(Paragraph::new(line), area);
     } else {
-        let line = Line::from(vec![
+        let left = Line::from(vec![
             Span::styled(
                 " Enter ",
                 Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD),
@@ -266,6 +392,11 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
             ),
             Span::styled("newline   ", Style::default().fg(TEXT_MUTED)),
             Span::styled(
+                "Shift+Tab ",
+                Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("mode   ", Style::default().fg(TEXT_MUTED)),
+            Span::styled(
                 "PgUp/PgDn ",
                 Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD),
             ),
@@ -276,7 +407,21 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
             ),
             Span::styled("quit", Style::default().fg(TEXT_MUTED)),
         ]);
-        f.render_widget(Paragraph::new(line), area);
+
+        let left_w = left.width();
+        let right_w = ctx_label.width();
+        if (area.width as usize) > left_w + right_w + 2 {
+            let pad = (area.width as usize).saturating_sub(left_w + right_w);
+            let mut spans = left.spans;
+            spans.push(Span::raw(" ".repeat(pad)));
+            spans.push(Span::styled(
+                ctx_label,
+                Style::default().fg(ctx_color).add_modifier(Modifier::BOLD),
+            ));
+            f.render_widget(Paragraph::new(Line::from(spans)), area);
+        } else {
+            f.render_widget(Paragraph::new(left), area);
+        }
     }
 }
 
@@ -675,6 +820,60 @@ fn render_autocomplete(
                     Style::default().fg(TEXT_MUTED).bg(bg),
                 ),
             ]))
+            .style(Style::default().bg(bg))
+        })
+        .collect();
+
+    f.render_widget(List::new(items).block(block), popup);
+}
+
+fn render_at_autocomplete(
+    f: &mut Frame,
+    input_area: Rect,
+    files: &[String],
+    selected: usize,
+) {
+    let total = files.len();
+    let max_visible = total.min(7);
+    let sel = selected.min(total.saturating_sub(1));
+    let start = sel.saturating_sub(max_visible.saturating_sub(1));
+
+    let height = (max_visible as u16) + 2;
+    let width = input_area.width.min(64);
+    let y = input_area.y.saturating_sub(height);
+    let popup = Rect::new(input_area.x, y, width, height);
+
+    f.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(Span::styled(
+            format!(" Files ({}/{}, Tab / Enter) ", sel + 1, total),
+            Style::default().fg(ACCENT_SOFT),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_DIM))
+        .style(Style::default().bg(BG_PANEL));
+
+    let items: Vec<ListItem> = files
+        .iter()
+        .skip(start)
+        .take(max_visible)
+        .enumerate()
+        .map(|(offset, path)| {
+            let i = start + offset;
+            let is_sel = i == sel;
+            let bg = if is_sel { BG_HIGHLIGHT } else { BG_PANEL };
+            ListItem::new(Line::from(Span::styled(
+                format!(" @{path}"),
+                if is_sel {
+                    Style::default()
+                        .fg(ACCENT)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(TEXT_PRIMARY).bg(bg)
+                },
+            )))
             .style(Style::default().bg(bg))
         })
         .collect();

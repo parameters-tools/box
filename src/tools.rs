@@ -191,6 +191,87 @@ pub fn tool_definitions() -> Value {
                     "required": []
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "docker_inspect",
+                "description": "Inspect a running or stopped Docker container in detail: state, health, ports, networks, mounts, masked env vars, live CPU/memory stats, and recent logs.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "container": {
+                            "type": "string",
+                            "description": "Container name or ID to inspect."
+                        },
+                        "include_logs": {
+                            "type": "boolean",
+                            "description": "Whether to include recent container logs (default true)."
+                        },
+                        "tail": {
+                            "type": "integer",
+                            "description": "Number of log lines to fetch (default 40)."
+                        }
+                    },
+                    "required": ["container"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "docker_run",
+                "description": "Spawn a Docker container in detached mode (`docker run -d`) and keep it running in the background.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "tag": {
+                            "type": "string",
+                            "description": "Image tag to run, e.g. box-demo-api:latest"
+                        },
+                        "name": {
+                            "type": "string",
+                            "description": "Optional container name (--name)."
+                        },
+                        "host_port": {
+                            "type": "integer",
+                            "description": "Optional host port to bind on 127.0.0.1."
+                        },
+                        "container_port": {
+                            "type": "integer",
+                            "description": "Optional container port to expose."
+                        },
+                        "restart": {
+                            "type": "string",
+                            "enum": ["no", "unless-stopped", "always"],
+                            "description": "Optional restart policy (default 'no')."
+                        },
+                        "env": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional environment variables in KEY=VALUE format."
+                        }
+                    },
+                    "required": ["tag"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "docker_watch",
+                "description": "Start continuously watching a running Docker container in the background (polls health/stats every 2s and auto-alerts on crash, restart, or unhealthy state).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "container": {
+                            "type": "string",
+                            "description": "Container name or ID to watch."
+                        }
+                    },
+                    "required": ["container"]
+                }
+            }
         }
     ])
 }
@@ -268,6 +349,59 @@ pub async fn execute_tool(workspace: &Path, name: &str, args: &Value) -> ToolOut
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             tool_docker_disk_usage(verbose).await
+        }
+        "docker_inspect" => {
+            let container = args.get("container").and_then(|v| v.as_str()).unwrap_or("");
+            let include_logs = args
+                .get("include_logs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let tail = args.get("tail").and_then(|v| v.as_u64()).unwrap_or(40).min(200) as u32;
+            tool_docker_inspect(container, include_logs, tail).await
+        }
+        "docker_run" => {
+            let tag = args
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("box-app:latest");
+            let name = args.get("name").and_then(|v| v.as_str());
+            let host_port = args
+                .get("host_port")
+                .and_then(|v| v.as_u64())
+                .map(|p| p as u16);
+            let container_port = args
+                .get("container_port")
+                .and_then(|v| v.as_u64())
+                .map(|p| p as u16);
+            let restart = args.get("restart").and_then(|v| v.as_str());
+            let env: Vec<String> = args
+                .get("env")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            tool_docker_run(tag, name, host_port, container_port, restart, &env).await
+        }
+        "docker_watch" => {
+            let container = args.get("container").and_then(|v| v.as_str()).unwrap_or("");
+            match probe_container_watch(container).await {
+                Ok(snap) => ToolOutput {
+                    ok: true,
+                    summary: format!("Started watching {container} ({})", snap.status),
+                    body: format!(
+                        "Now watching {container}. Status: {}, Health: {}, Stats: {}",
+                        snap.status, snap.health, snap.stats
+                    ),
+                },
+                Err(e) => ToolOutput {
+                    ok: false,
+                    summary: format!("Cannot watch {container}"),
+                    body: e,
+                },
+            }
         }
         _ => ToolOutput {
             ok: false,
@@ -872,6 +1006,499 @@ async fn tool_docker_disk_usage(verbose: bool) -> ToolOutput {
     }
 }
 
+fn mask_env_entry(entry: &str) -> String {
+    let Some((k, v)) = entry.split_once('=') else {
+        return entry.to_string();
+    };
+    let upper = k.to_uppercase();
+    let is_secret = ["KEY", "SECRET", "TOKEN", "PASS", "PWD", "AUTH", "CREDENTIAL"]
+        .iter()
+        .any(|pat| upper.contains(pat));
+    if is_secret && !v.is_empty() {
+        format!("{k}=***")
+    } else {
+        entry.to_string()
+    }
+}
+
+async fn tool_docker_inspect(container: &str, include_logs: bool, tail: u32) -> ToolOutput {
+    let container = container.trim();
+    if container.is_empty() {
+        return ToolOutput {
+            ok: false,
+            summary: "Missing container name or ID".to_string(),
+            body: "Provide a non-empty container name or ID to inspect.".to_string(),
+        };
+    }
+
+    let inspect_out = match Command::new("docker")
+        .args(["inspect", container])
+        .output()
+        .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: format!("Failed to run docker inspect {container}"),
+                body: e.to_string(),
+            };
+        }
+    };
+
+    if !inspect_out.status.success() {
+        let stderr = String::from_utf8_lossy(&inspect_out.stderr).trim().to_string();
+        return ToolOutput {
+            ok: false,
+            summary: format!("Container '{container}' not found"),
+            body: stderr,
+        };
+    }
+
+    let raw_json = String::from_utf8_lossy(&inspect_out.stdout);
+    let parsed: Value = serde_json::from_str(&raw_json).unwrap_or(Value::Null);
+    let obj = parsed
+        .as_array()
+        .and_then(|a| a.first())
+        .unwrap_or(&Value::Null);
+
+    let name = obj
+        .get("Name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(container)
+        .trim_start_matches('/');
+    let id_short: String = obj
+        .get("Id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(12)
+        .collect();
+    let image = obj
+        .pointer("/Config/Image")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+
+    let state = obj.get("State").unwrap_or(&Value::Null);
+    let status = state
+        .get("Status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let running = state
+        .get("Running")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let exit_code = state
+        .get("ExitCode")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let restarts = obj
+        .get("RestartCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let started_at = state
+        .get("StartedAt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let health = state
+        .pointer("/Health/Status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
+
+    let cmd = obj
+        .pointer("/Config/Cmd")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let entrypoint = obj
+        .pointer("/Config/Entrypoint")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+
+    let ports = obj
+        .pointer("/NetworkSettings/Ports")
+        .and_then(|v| v.as_object())
+        .map(|map| {
+            let mut list = Vec::new();
+            for (k, v) in map {
+                if let Some(arr) = v.as_array() {
+                    for b in arr {
+                        let ip = b.get("HostIp").and_then(|x| x.as_str()).unwrap_or("0.0.0.0");
+                        let hp = b.get("HostPort").and_then(|x| x.as_str()).unwrap_or("?");
+                        list.push(format!("{ip}:{hp} -> {k}"));
+                    }
+                } else {
+                    list.push(format!("{k} (exposed only)"));
+                }
+            }
+            list
+        })
+        .unwrap_or_default();
+
+    let networks = obj
+        .pointer("/NetworkSettings/Networks")
+        .and_then(|v| v.as_object())
+        .map(|map| {
+            map.iter()
+                .map(|(n, info)| {
+                    let ip = info
+                        .get("IPAddress")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("none");
+                    format!("{n} (IP: {ip})")
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let mounts = obj
+        .get("Mounts")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|m| {
+                    let kind = m.get("Type").and_then(|x| x.as_str()).unwrap_or("bind");
+                    let src = m.get("Source").and_then(|x| x.as_str()).unwrap_or("");
+                    let dst = m.get("Destination").and_then(|x| x.as_str()).unwrap_or("");
+                    let rw = if m.get("RW").and_then(|x| x.as_bool()).unwrap_or(true) {
+                        "rw"
+                    } else {
+                        "ro"
+                    };
+                    format!("[{kind}] {src} -> {dst} ({rw})")
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let env_vars = obj
+        .pointer("/Config/Env")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(mask_env_entry)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let stats_line = if running {
+        Command::new("docker")
+            .args([
+                "stats",
+                "--no-stream",
+                "--format",
+                "CPU: {{.CPUPerc}} | Mem: {{.MemUsage}} ({{.MemPerc}}) | Net: {{.NetIO}} | PIDs: {{.PIDs}}",
+                container,
+            ])
+            .output()
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unavailable".to_string())
+    } else {
+        "container not running".to_string()
+    };
+
+    let logs_section = if include_logs {
+        let tail_str = tail.to_string();
+        Command::new("docker")
+            .args(["logs", "--tail", &tail_str, container])
+            .output()
+            .await
+            .ok()
+            .map(|o| {
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    "(no logs)".to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            })
+            .unwrap_or_else(|| "(failed to read logs)".to_string())
+    } else {
+        "(skipped)".to_string()
+    };
+
+    let summary = format!("Inspected {name} ({status}, health: {health})");
+    let body = format!(
+        "Container: {name} ({id_short})\n\
+         Image: {image}\n\
+         State: {status} | Running: {running} | ExitCode: {exit_code} | Restarts: {restarts} | Health: {health}\n\
+         StartedAt: {started_at}\n\
+         Entrypoint: {entrypoint}\n\
+         Cmd: {cmd}\n\
+         Stats: {stats_line}\n\n\
+         Ports:\n{}\n\n\
+         Networks:\n{}\n\n\
+         Mounts:\n{}\n\n\
+         Env (masked):\n{}\n\n\
+         Recent Logs (tail {tail}):\n{logs_section}",
+        if ports.is_empty() {
+            "  (none)".to_string()
+        } else {
+            ports.iter().map(|p| format!("  {p}")).collect::<Vec<_>>().join("\n")
+        },
+        if networks.is_empty() {
+            "  (none)".to_string()
+        } else {
+            networks.iter().map(|n| format!("  {n}")).collect::<Vec<_>>().join("\n")
+        },
+        if mounts.is_empty() {
+            "  (none)".to_string()
+        } else {
+            mounts.iter().map(|m| format!("  {m}")).collect::<Vec<_>>().join("\n")
+        },
+        if env_vars.is_empty() {
+            "  (none)".to_string()
+        } else {
+            env_vars.iter().map(|e| format!("  {e}")).collect::<Vec<_>>().join("\n")
+        }
+    );
+
+    ToolOutput {
+        ok: true,
+        summary,
+        body,
+    }
+}
+
+async fn tool_docker_run(
+    tag: &str,
+    name: Option<&str>,
+    host_port: Option<u16>,
+    container_port: Option<u16>,
+    restart: Option<&str>,
+    env: &[String],
+) -> ToolOutput {
+    let mut cmd = Command::new("docker");
+    cmd.arg("run").arg("-d");
+
+    if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--name").arg(n);
+    }
+
+    if let Some(r) = restart.filter(|s| matches!(*s, "no" | "unless-stopped" | "always")) {
+        cmd.arg("--restart").arg(r);
+    }
+
+    if let (Some(hp), Some(cp)) = (host_port, container_port) {
+        cmd.arg("-p").arg(format!("127.0.0.1:{hp}:{cp}"));
+    } else if let Some(cp) = container_port {
+        cmd.arg("-p").arg(format!("127.0.0.1:0:{cp}"));
+    }
+
+    for item in env {
+        cmd.arg("-e").arg(item);
+    }
+
+    cmd.arg(tag);
+
+    let out = match cmd.output().await {
+        Ok(o) => o,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: format!("Failed to start {tag}"),
+                body: e.to_string(),
+            };
+        }
+    };
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return ToolOutput {
+            ok: false,
+            summary: format!("docker run failed for {tag}"),
+            body: stderr,
+        };
+    }
+
+    let container_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let short_id: String = container_id.chars().take(12).collect();
+
+    tokio::time::sleep(Duration::from_millis(900)).await;
+
+    let running = Command::new("docker")
+        .args(["inspect", "-f", "{{.State.Running}}", &container_id])
+        .output()
+        .await
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+        .unwrap_or(false);
+
+    let port_info = Command::new("docker")
+        .args(["port", &container_id])
+        .output()
+        .await
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "(none)".to_string());
+
+    let display_name = name.unwrap_or(&short_id);
+    if running {
+        ToolOutput {
+            ok: true,
+            summary: format!("Started {display_name} ({short_id}) from {tag}"),
+            body: format!(
+                "Container ID: {short_id}\nImage: {tag}\nRunning: true\nPorts:\n{port_info}"
+            ),
+        }
+    } else {
+        let logs = Command::new("docker")
+            .args(["logs", "--tail", "30", &container_id])
+            .output()
+            .await
+            .ok()
+            .map(|o| {
+                format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+                .trim()
+                .to_string()
+            })
+            .unwrap_or_default();
+        ToolOutput {
+            ok: false,
+            summary: format!("Container {display_name} exited right after startup"),
+            body: format!("Container ID: {short_id}\nLogs:\n{logs}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchSnapshot {
+    pub container: String,
+    pub running: bool,
+    pub status: String,
+    pub health: String,
+    pub restarts: u64,
+    pub exit_code: i64,
+    pub stats: String,
+}
+
+pub async fn probe_container_watch(container: &str) -> Result<WatchSnapshot, String> {
+    let container = container.trim();
+    if container.is_empty() {
+        return Err("Missing container name or ID".to_string());
+    }
+
+    let inspect_out = Command::new("docker")
+        .args(["inspect", container])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to inspect {container}: {e}"))?;
+
+    if !inspect_out.status.success() {
+        return Err(String::from_utf8_lossy(&inspect_out.stderr)
+            .trim()
+            .to_string());
+    }
+
+    let parsed: Value =
+        serde_json::from_slice(&inspect_out.stdout).unwrap_or(Value::Null);
+    let obj = parsed
+        .as_array()
+        .and_then(|a| a.first())
+        .unwrap_or(&Value::Null);
+    let state = obj.get("State").unwrap_or(&Value::Null);
+
+    let running = state
+        .get("Running")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let status = state
+        .get("Status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let health = state
+        .pointer("/Health/Status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .to_string();
+    let restarts = obj
+        .get("RestartCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let exit_code = state
+        .get("ExitCode")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+
+    let stats = if running {
+        Command::new("docker")
+            .args([
+                "stats",
+                "--no-stream",
+                "--format",
+                "CPU {{.CPUPerc}} • Mem {{.MemUsage}}",
+                container,
+            ])
+            .output()
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "stats n/a".to_string())
+    } else {
+        format!("exit {exit_code}")
+    };
+
+    Ok(WatchSnapshot {
+        container: container.to_string(),
+        running,
+        status,
+        health,
+        restarts,
+        exit_code,
+        stats,
+    })
+}
+
+pub async fn fetch_container_logs(container: &str, tail: u32) -> String {
+    let tail_str = tail.to_string();
+    Command::new("docker")
+        .args(["logs", "--tail", &tail_str, container])
+        .output()
+        .await
+        .ok()
+        .map(|o| {
+            format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+            .trim()
+            .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "(no logs)".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,8 +1512,15 @@ mod tests {
     }
 
     #[test]
-    fn tool_definitions_has_nine_tools() {
+    fn tool_definitions_has_twelve_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.as_array().unwrap().len(), 9);
+        assert_eq!(defs.as_array().unwrap().len(), 12);
+    }
+
+    #[test]
+    fn masks_secret_env_vars() {
+        assert_eq!(mask_env_entry("PORT=8080"), "PORT=8080");
+        assert_eq!(mask_env_entry("API_KEY=secret123"), "API_KEY=***");
+        assert_eq!(mask_env_entry("DB_PASSWORD=hunter2"), "DB_PASSWORD=***");
     }
 }

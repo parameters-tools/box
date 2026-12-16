@@ -17,9 +17,24 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Switch LLM model (or list Ollama models)",
     },
     SlashCommand {
+        name: "/mode",
+        usage: "/mode [auto|ask|plan]",
+        description: "Switch permission mode (same as Shift+Tab)",
+    },
+    SlashCommand {
         name: "/inspect",
         usage: "/inspect",
         description: "Run inspect_repo directly on the workspace",
+    },
+    SlashCommand {
+        name: "/watch",
+        usage: "/watch <container>",
+        description: "Continuously monitor a container & auto-alert on crash",
+    },
+    SlashCommand {
+        name: "/unwatch",
+        usage: "/unwatch",
+        description: "Stop watching the current container",
     },
     SlashCommand {
         name: "/status",
@@ -77,7 +92,7 @@ mod tests {
     #[test]
     fn matches_dir_and_model() {
         let m = matching_commands("/m");
-        assert_eq!(m.len(), 1);
-        assert_eq!(m[0].name, "/model");
+        let names: Vec<&str> = m.iter().map(|c| c.name).collect();
+        assert_eq!(names, vec!["/model", "/mode"]);
     }
 }

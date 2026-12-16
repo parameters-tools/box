@@ -7,15 +7,57 @@ use tokio::sync::{mpsc, oneshot};
 use crate::agent::{AgentConfig, AgentUpdate, TokenUsage, list_ollama_models, run_agent_task};
 use crate::commands::matching_commands;
 use crate::sessions::{SessionData, list_sessions, new_session_id, now_epoch_secs, save_session};
-use crate::tools::{check_docker_daemon, execute_tool};
+use crate::tools::{
+    WatchSnapshot, check_docker_daemon, execute_tool, fetch_container_logs, probe_container_watch,
+};
 
 pub const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    Auto,
+    Ask,
+    Plan,
+}
+
+impl PermissionMode {
+    pub fn next(self) -> Self {
+        match self {
+            PermissionMode::Auto => PermissionMode::Ask,
+            PermissionMode::Ask => PermissionMode::Plan,
+            PermissionMode::Plan => PermissionMode::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PermissionMode::Auto => "Auto",
+            PermissionMode::Ask => "Ask",
+            PermissionMode::Plan => "Plan (Read-Only)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum StepStatus {
+    Running,
+    Success,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolStep {
+    pub name: String,
+    pub status: StepStatus,
+    pub detail: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FeedKind {
     UserPrompt,
     Info,
     Tool,
+    StepTree,
     Success,
     Error,
 }
@@ -25,9 +67,17 @@ pub struct FeedEntry {
     pub kind: FeedKind,
     pub title: String,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<ToolStep>,
 }
 
 #[derive(Debug)]
+pub struct WatchState {
+    pub container: String,
+    pub snapshot: Option<WatchSnapshot>,
+    pub cancel_tx: Option<oneshot::Sender<()>>,
+}
+
 pub struct ConfirmPrompt {
     pub title: String,
     pub detail: String,
@@ -71,6 +121,7 @@ pub struct App {
     pub workspace: PathBuf,
     pub docker_ok: bool,
     pub agent_config: AgentConfig,
+    pub permission_mode: PermissionMode,
 
     pub session_id: String,
     pub session_title: String,
@@ -80,6 +131,7 @@ pub struct App {
     pub resume_picker: Option<ResumePickerState>,
     pub pending_confirm: Option<ConfirmPrompt>,
     pub show_context_modal: bool,
+    pub watch_state: Option<WatchState>,
 
     pub is_busy: bool,
     pub is_streaming_reply: bool,
@@ -114,6 +166,7 @@ impl App {
                 "Describe what to containerize & test (e.g. \"Dockerize this app and test it\"), or type / for commands."
                     .to_string(),
             ),
+            steps: Vec::new(),
         }];
 
         Self {
@@ -126,6 +179,7 @@ impl App {
             workspace,
             docker_ok,
             agent_config,
+            permission_mode: PermissionMode::Auto,
             session_id: new_session_id(),
             session_title: String::new(),
             chat_history: Vec::new(),
@@ -134,6 +188,7 @@ impl App {
             resume_picker: None,
             pending_confirm: None,
             show_context_modal: false,
+            watch_state: None,
             is_busy: false,
             is_streaming_reply: false,
             status_label: String::new(),
@@ -152,6 +207,7 @@ impl App {
             kind,
             title: title.into(),
             detail,
+            steps: Vec::new(),
         });
         self.scroll_from_bottom = 0;
     }
@@ -277,6 +333,43 @@ impl App {
         true
     }
 
+    /// Return `(prefix_start_byte, matching_relative_paths)` when typing `@...` before cursor.
+    pub fn matching_at_files(&self) -> Option<(usize, Vec<String>)> {
+        let before = &self.input[..self.cursor];
+        let at_idx = before.rfind('@')?;
+        // Ensure '@' is at start or preceded by whitespace
+        if at_idx > 0 && !before[..at_idx].chars().last()?.is_whitespace() {
+            return None;
+        }
+        let query = &before[at_idx + 1..];
+        if query.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let q = query.to_lowercase();
+        let all = list_workspace_files(&self.workspace, 2, 120);
+        let filtered: Vec<String> = all
+            .into_iter()
+            .filter(|f| q.is_empty() || f.to_lowercase().contains(&q))
+            .collect();
+        if filtered.is_empty() {
+            None
+        } else {
+            Some((at_idx, filtered))
+        }
+    }
+
+    pub fn apply_at_autocomplete(&mut self) -> bool {
+        let Some((at_idx, matches)) = self.matching_at_files() else {
+            return false;
+        };
+        let chosen = &matches[self.autocomplete_idx.min(matches.len() - 1)];
+        let replacement = format!("@{chosen} ");
+        self.input.replace_range(at_idx..self.cursor, &replacement);
+        self.cursor = at_idx + replacement.len();
+        self.autocomplete_idx = 0;
+        true
+    }
+
     pub fn cancel_task(&mut self) {
         if let Some(tx) = self.cancel_tx.take() {
             let _ = tx.send(());
@@ -371,6 +464,37 @@ impl App {
                     );
                 }
             }
+            "/mode" => {
+                if arg.is_empty() {
+                    self.permission_mode = self.permission_mode.next();
+                    self.push_feed(
+                        FeedKind::Success,
+                        format!("Switched permission mode to {}", self.permission_mode.label()),
+                        None,
+                    );
+                } else {
+                    let target = match arg.to_lowercase().as_str() {
+                        "auto" => Some(PermissionMode::Auto),
+                        "ask" => Some(PermissionMode::Ask),
+                        "plan" | "readonly" | "read-only" => Some(PermissionMode::Plan),
+                        _ => None,
+                    };
+                    if let Some(m) = target {
+                        self.permission_mode = m;
+                        self.push_feed(
+                            FeedKind::Success,
+                            format!("Switched permission mode to {}", m.label()),
+                            None,
+                        );
+                    } else {
+                        self.push_feed(
+                            FeedKind::Error,
+                            "Usage: /mode <auto|ask|plan>",
+                            None,
+                        );
+                    }
+                }
+            }
             "/inspect" => {
                 let ws = self.workspace.clone();
                 let tx = self.event_tx.clone();
@@ -387,6 +511,30 @@ impl App {
                     });
                     let _ = tx.send(AgentUpdate::Finished);
                 });
+            }
+            "/watch" => {
+                if arg.is_empty() {
+                    self.push_feed(
+                        FeedKind::Error,
+                        "Usage: /watch <container>",
+                        None,
+                    );
+                } else {
+                    self.start_watch(arg.to_string());
+                    self.push_feed(
+                        FeedKind::Info,
+                        format!("Watching container '{arg}' (polling every 2s)"),
+                        Some("Use /unwatch to stop watching.".to_string()),
+                    );
+                }
+            }
+            "/unwatch" => {
+                if self.watch_state.is_some() {
+                    self.stop_watch();
+                    self.push_feed(FeedKind::Info, "Stopped watching container", None);
+                } else {
+                    self.push_feed(FeedKind::Info, "No active container watch", None);
+                }
             }
             "/status" => {
                 self.docker_ok = check_docker_daemon();
@@ -526,6 +674,74 @@ impl App {
         );
     }
 
+    pub fn stop_watch(&mut self) {
+        if let Some(mut ws) = self.watch_state.take() {
+            if let Some(tx) = ws.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    pub fn start_watch(&mut self, container: String) {
+        self.stop_watch();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        self.watch_state = Some(WatchState {
+            container: container.clone(),
+            snapshot: None,
+            cancel_tx: Some(cancel_tx),
+        });
+
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let mut prev_restarts: Option<u64> = None;
+            let mut was_running = false;
+            let mut alerted = false;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+
+            loop {
+                tokio::select! {
+                    _ = &mut cancel_rx => break,
+                    _ = interval.tick() => {
+                        match probe_container_watch(&container).await {
+                            Ok(snap) => {
+                                let crashed = !snap.running && (was_running || snap.exit_code != 0);
+                                let restarted = prev_restarts.is_some_and(|r| snap.restarts > r);
+                                let unhealthy = snap.health == "unhealthy";
+
+                                was_running = snap.running;
+                                prev_restarts = Some(snap.restarts);
+
+                                let _ = tx.send(AgentUpdate::WatchTick(snap.clone()));
+
+                                if !alerted && (crashed || restarted || unhealthy) {
+                                    alerted = true;
+                                    let reason = if crashed {
+                                        format!("Container exited (code {})", snap.exit_code)
+                                    } else if unhealthy {
+                                        "Container healthcheck reported unhealthy".to_string()
+                                    } else {
+                                        format!("Container restarted (count: {})", snap.restarts)
+                                    };
+                                    let logs = fetch_container_logs(&container, 40).await;
+                                    let _ = tx.send(AgentUpdate::WatchAlert {
+                                        container: container.clone(),
+                                        reason,
+                                        logs,
+                                    });
+                                } else if snap.running && snap.health != "unhealthy" {
+                                    alerted = false;
+                                }
+                            }
+                            Err(_) => {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     fn start_agent(&mut self, goal: String) {
         if self.is_busy {
             self.cancel_task();
@@ -550,10 +766,11 @@ impl App {
         let config = self.agent_config.clone();
         let ws = self.workspace.clone();
         let prior = self.chat_history.clone();
+        let mode = self.permission_mode;
         let tx = self.event_tx.clone();
 
         tokio::spawn(async move {
-            run_agent_task(config, ws, prior, goal, tx, cancel_rx).await;
+            run_agent_task(config, ws, prior, goal, mode, tx, cancel_rx).await;
         });
     }
 
@@ -565,21 +782,64 @@ impl App {
             }
             AgentUpdate::ToolStart { name, detail } => {
                 self.is_streaming_reply = false;
-                let title = if detail.is_empty() {
-                    format!("Running {name}...")
-                } else {
-                    format!("Running {name} ({detail})...")
+                let step = ToolStep {
+                    name,
+                    status: StepStatus::Running,
+                    detail,
                 };
-                self.push_feed(FeedKind::Tool, title, None);
+                if let Some(last) = self
+                    .feed
+                    .last_mut()
+                    .filter(|e| matches!(e.kind, FeedKind::StepTree))
+                {
+                    last.steps.push(step);
+                    self.scroll_from_bottom = 0;
+                } else {
+                    self.feed.push(FeedEntry {
+                        kind: FeedKind::StepTree,
+                        title: "Steps".to_string(),
+                        detail: None,
+                        steps: vec![step],
+                    });
+                    self.scroll_from_bottom = 0;
+                }
             }
             AgentUpdate::ToolDone { name, ok, summary } => {
                 self.is_streaming_reply = false;
-                let kind = if ok {
-                    FeedKind::Success
+                let new_status = if ok {
+                    StepStatus::Success
                 } else {
-                    FeedKind::Error
+                    StepStatus::Failed
                 };
-                self.push_feed(kind, format!("{name}: {summary}"), None);
+                if let Some(last) = self
+                    .feed
+                    .last_mut()
+                    .filter(|e| matches!(e.kind, FeedKind::StepTree))
+                {
+                    if let Some(step) = last
+                        .steps
+                        .iter_mut()
+                        .rev()
+                        .find(|s| s.name == name && s.status == StepStatus::Running)
+                    {
+                        step.status = new_status;
+                        step.detail = summary;
+                    } else {
+                        last.steps.push(ToolStep {
+                            name,
+                            status: new_status,
+                            detail: summary,
+                        });
+                    }
+                    self.scroll_from_bottom = 0;
+                } else {
+                    let kind = if ok {
+                        FeedKind::Success
+                    } else {
+                        FeedKind::Error
+                    };
+                    self.push_feed(kind, format!("{name}: {summary}"), None);
+                }
             }
             AgentUpdate::StreamDelta(delta) => {
                 if self.is_streaming_reply {
@@ -614,6 +874,33 @@ impl App {
                 self.total_usage.completion_tokens += u.completion_tokens;
                 self.total_usage.total_tokens += u.total_tokens;
                 self.last_usage = Some(u);
+            }
+            AgentUpdate::StartWatch(container) => {
+                self.start_watch(container);
+            }
+            AgentUpdate::WatchTick(snap) => {
+                if let Some(ws) = &mut self.watch_state {
+                    if ws.container == snap.container {
+                        ws.snapshot = Some(snap);
+                    }
+                }
+            }
+            AgentUpdate::WatchAlert {
+                container,
+                reason,
+                logs,
+            } => {
+                self.push_feed(
+                    FeedKind::Error,
+                    format!("Watch alert for {container}: {reason}"),
+                    None,
+                );
+                if !self.is_busy {
+                    let prompt = format!(
+                        "Watch alert: container `{container}` triggered an alert ({reason}).\n\nRecent logs:\n```\n{logs}\n```\n\nDiagnose what happened and report or fix if needed."
+                    );
+                    self.start_agent(prompt);
+                }
             }
             AgentUpdate::AssistantReply(text) => {
                 if self.is_streaming_reply {
@@ -687,6 +974,53 @@ pub fn compute_context_stats(history: &[Value], last: Option<&TokenUsage>) -> Co
         ctx_limit: CTX_LIMIT,
         pct,
     }
+}
+
+fn list_workspace_files(root: &PathBuf, max_depth: usize, limit: usize) -> Vec<String> {
+    let ignore = [
+        ".git",
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".next",
+        "dist",
+    ];
+    let mut out = Vec::new();
+    let mut stack = vec![(root.clone(), String::new(), 0usize)];
+
+    while let Some((dir, prefix, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if out.len() >= limit {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if ignore.contains(&name.as_str()) {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                if depth < max_depth {
+                    stack.push((entry.path(), rel, depth + 1));
+                }
+            } else {
+                out.push(rel);
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 #[cfg(test)]

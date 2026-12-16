@@ -149,13 +149,23 @@ fn handle_key(app: &mut App, key: KeyEvent) {
 
     let ac_matches = matching_commands(&app.input);
     let ac_open = !ac_matches.is_empty();
+    let at_matches = app.matching_at_files().map(|(_, f)| f).unwrap_or_default();
+    let at_open = !ac_open && !at_matches.is_empty();
 
     match key.code {
+        KeyCode::BackTab => {
+            app.permission_mode = app.permission_mode.next();
+        }
+        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            app.permission_mode = app.permission_mode.next();
+        }
         KeyCode::Enter => {
             if key.modifiers.contains(KeyModifiers::SHIFT)
                 || key.modifiers.contains(KeyModifiers::ALT)
             {
                 app.insert_char('\n');
+            } else if at_open {
+                app.apply_at_autocomplete();
             } else if ac_open
                 && ac_matches.len() > 1
                 && !ac_matches
@@ -177,6 +187,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Tab => {
             if ac_open {
                 app.apply_autocomplete();
+            } else if at_open {
+                app.apply_at_autocomplete();
             }
         }
         KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -193,6 +205,13 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 } else {
                     app.autocomplete_idx - 1
                 };
+            } else if at_open {
+                let len = at_matches.len();
+                app.autocomplete_idx = if app.autocomplete_idx == 0 {
+                    len - 1
+                } else {
+                    app.autocomplete_idx - 1
+                };
             } else {
                 app.history_prev();
             }
@@ -200,6 +219,9 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Down => {
             if ac_open {
                 let len = ac_matches.len();
+                app.autocomplete_idx = (app.autocomplete_idx + 1) % len;
+            } else if at_open {
+                let len = at_matches.len();
                 app.autocomplete_idx = (app.autocomplete_idx + 1) % len;
             } else {
                 app.history_next();

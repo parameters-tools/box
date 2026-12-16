@@ -10,7 +10,8 @@ pub struct TokenUsage {
     pub total_tokens: u64,
 }
 
-use crate::tools::{execute_tool, tool_definitions};
+use crate::app::PermissionMode;
+use crate::tools::{WatchSnapshot, execute_tool, tool_definitions};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmProvider {
@@ -129,6 +130,13 @@ pub enum AgentUpdate {
     },
     StreamDelta(String),
     Usage(TokenUsage),
+    StartWatch(String),
+    WatchTick(WatchSnapshot),
+    WatchAlert {
+        container: String,
+        reason: String,
+        logs: String,
+    },
     AssistantReply(String),
     HistoryUpdated(Vec<Value>),
     Error(String),
@@ -139,29 +147,32 @@ pub enum AgentUpdate {
 const SYSTEM_PROMPT: &str = "\
 You are BOX, a focused Docker deployment agent.
 Your job is to containerize, build, and test the user's project inside the active workspace.
-You have 9 focused tools:
+You have 12 focused tools:
 1. inspect_repo: inspect files and manifests in the workspace.
 2. read_file: read a specific file inside the workspace.
 3. write_dockerfile: write Dockerfile and optional .dockerignore.
 4. docker_build: run `docker build -t <tag> .`.
-5. docker_test: run and test the built container (with container_port + health_path for servers, or command for CLI tools).
-6. docker_list: list local Docker images and running/stopped containers.
-7. docker_stop: gracefully stop a running container without removing it.
-8. docker_remove: remove a Docker image or container.
-9. docker_disk_usage: check Docker disk usage across images, containers, volumes, and build cache.
+5. docker_test: run and test the built container (temporary --rm smoke test).
+6. docker_run: spawn a container in detached mode (`docker run -d`) and keep it running.
+7. docker_list: list local Docker images and running/stopped containers.
+8. docker_stop: gracefully stop a running container without removing it.
+9. docker_remove: remove a Docker image or container.
+10. docker_disk_usage: check Docker disk usage across images, containers, volumes, and build cache.
+11. docker_inspect: inspect a running or stopped container in detail (state, health, ports, networks, mounts, masked env vars, live stats, and logs).
+12. docker_watch: continuously watch a running container in the background and auto-alert on crash, restart, or unhealthy state.
 
-Workflow:
-- First call inspect_repo (and read_file if needed) to understand the runtime, dependencies, entrypoint, and port.
-- Write a clean, minimal, multi-stage (where appropriate) Dockerfile + .dockerignore using write_dockerfile.
-- Build the image with docker_build. If the build fails, inspect the error, fix the Dockerfile, and rebuild.
-- Test the image with docker_test. Verify it starts cleanly and responds/exits as expected.
-- Once verified, give a concise final summary with the image tag, exposed port/command, and test result.";
+Rules:
+- Strictly follow the user's actual request. Do NOT perform unrequested write, build, stop, or remove actions.
+- If the user only asks to inspect, read, check, or explain (e.g. 'inspect the Dockerfile' or 'inspect running containers'), ONLY use read-only tools (inspect_repo, read_file, docker_list, docker_disk_usage, docker_inspect) and answer directly without modifying files or building/running containers.
+- Only run the full write_dockerfile -> docker_build -> docker_test workflow when the user explicitly asks to dockerize, containerize, build, or test the app.
+- When building/fixing an app: inspect first, write a clean minimal Dockerfile + .dockerignore, build with docker_build (fixing errors if needed), test with docker_test, and summarize concisely.";
 
 pub async fn run_agent_task(
     config: AgentConfig,
     workspace: PathBuf,
     prior_messages: Vec<Value>,
     user_goal: String,
+    permission_mode: PermissionMode,
     tx: mpsc::UnboundedSender<AgentUpdate>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
@@ -249,21 +260,75 @@ pub async fn run_agent_task(
 
             let detail = summarize_tool_args(&name, &args);
 
-            // Require explicit Yes/No confirmation from the user before destructive removal
-            if name == "docker_remove" {
-                let target_type = args
-                    .get("target_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("image");
-                let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let is_mutating = matches!(
+                name.as_str(),
+                "write_dockerfile"
+                    | "docker_build"
+                    | "docker_test"
+                    | "docker_run"
+                    | "docker_stop"
+                    | "docker_remove"
+            );
+
+            // Enforce Plan (Read-Only) mode
+            if permission_mode == PermissionMode::Plan && is_mutating {
+                let msg = format!(
+                    "Blocked `{name}` in Plan (Read-Only) mode — press Shift+Tab to switch to Ask or Auto."
+                );
+                let _ = tx.send(AgentUpdate::ToolDone {
+                    name: name.clone(),
+                    ok: false,
+                    summary: msg.clone(),
+                });
+                let mut tool_msg = json!({
+                    "role": "tool",
+                    "content": msg,
+                });
+                if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
+                    tool_msg["tool_call_id"] = json!(id);
+                }
+                if config.provider == LlmProvider::Ollama {
+                    tool_msg["name"] = json!(name);
+                }
+                messages.push(tool_msg);
+                continue;
+            }
+
+            // Require explicit Yes/No confirmation in Ask mode (for any mutating tool)
+            // or in Auto mode for destructive `docker_remove`.
+            let needs_confirm = name == "docker_remove"
+                || (permission_mode == PermissionMode::Ask && is_mutating);
+
+            if needs_confirm {
+                let (confirm_title, confirm_detail) = if name == "docker_remove" {
+                    let target_type = args
+                        .get("target_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("image");
+                    let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                    (
+                        format!("Remove Docker {target_type}?"),
+                        format!("Target: {target}"),
+                    )
+                } else {
+                    (
+                        format!("Approve `{name}`?"),
+                        if detail.is_empty() {
+                            "Mutating action in Ask mode".to_string()
+                        } else {
+                            detail.clone()
+                        },
+                    )
+                };
+
                 let _ = tx.send(AgentUpdate::Status(
-                    format!("Waiting for confirmation to remove {target_type} {target}..."),
+                    format!("Waiting for confirmation ({name})..."),
                     progress,
                 ));
                 let (reply_tx, reply_rx) = oneshot::channel();
                 let _ = tx.send(AgentUpdate::Confirm {
-                    title: format!("Remove Docker {target_type}?"),
-                    detail: format!("Target: {target}"),
+                    title: confirm_title,
+                    detail: confirm_detail,
                     reply: reply_tx,
                 });
 
@@ -277,7 +342,7 @@ pub async fn run_agent_task(
                 };
 
                 if !approved {
-                    let msg = format!("Declined removing {target_type} {target} (user answered No).");
+                    let msg = format!("Declined `{name}` (user answered No).");
                     let _ = tx.send(AgentUpdate::ToolDone {
                         name: name.clone(),
                         ok: false,
@@ -321,6 +386,12 @@ pub async fn run_agent_task(
                 ok: tool_out.ok,
                 summary: tool_out.summary.clone(),
             });
+
+            if name == "docker_watch" && tool_out.ok {
+                if let Some(c) = args.get("container").and_then(|v| v.as_str()) {
+                    let _ = tx.send(AgentUpdate::StartWatch(c.trim().to_string()));
+                }
+            }
 
             let mut tool_msg = json!({
                 "role": "tool",
@@ -378,6 +449,17 @@ fn summarize_tool_args(name: &str, args: &Value) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or("box-app:latest")
             .to_string(),
+        "docker_run" => {
+            let tag = args
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("box-app:latest");
+            if let Some(name) = args.get("name").and_then(|v| v.as_str()) {
+                format!("{tag} --name {name}")
+            } else {
+                tag.to_string()
+            }
+        }
         "docker_test" => {
             let tag = args
                 .get("tag")
@@ -402,7 +484,7 @@ fn summarize_tool_args(name: &str, args: &Value) -> String {
             let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
             format!("{kind} {target}")
         }
-        "docker_stop" => args
+        "docker_stop" | "docker_inspect" | "docker_watch" => args
             .get("container")
             .and_then(|v| v.as_str())
             .unwrap_or("")
