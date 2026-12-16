@@ -302,76 +302,30 @@ fn render_feed(f: &mut Frame, area: Rect, app: &App) {
     let max_scroll = total_lines.saturating_sub(area.height);
     let scroll_top = max_scroll.saturating_sub(app.scroll_from_bottom.min(max_scroll));
 
-    if max_scroll > 0 && area.width > 12 {
-        let split = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(10), Constraint::Length(1)])
-            .split(area);
+    let para = Paragraph::new(Text::from(lines)).scroll((scroll_top, 0));
+    f.render_widget(para, area);
 
-        let para = Paragraph::new(Text::from(lines)).scroll((scroll_top, 0));
-        f.render_widget(para, split[0]);
-
-        render_scrollbar(f, split[1], total_lines, area.height, scroll_top);
-
-        // Show "↓ PgDn" pill at bottom-right of feed when scrolled up
-        if app.scroll_from_bottom > 0 && split[0].width > 14 && split[0].height > 1 {
-            let badge = " ↓ PgDn ";
-            let bw = badge.len() as u16;
-            let badge_rect = Rect::new(
-                split[0].x + split[0].width.saturating_sub(bw + 1),
-                split[0].y + split[0].height - 1,
-                bw,
-                1,
-            );
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    badge,
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(ACCENT_SOFT)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                badge_rect,
-            );
-        }
-    } else {
-        let para = Paragraph::new(Text::from(lines)).scroll((scroll_top, 0));
-        f.render_widget(para, area);
+    // Show "↓ PgDn" pill at bottom-right of feed when scrolled up
+    if app.scroll_from_bottom > 0 && area.width > 14 && area.height > 1 {
+        let badge = " ↓ PgDn ";
+        let bw = badge.len() as u16;
+        let badge_rect = Rect::new(
+            area.x + area.width.saturating_sub(bw + 1),
+            area.y + area.height - 1,
+            bw,
+            1,
+        );
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                badge,
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT_SOFT)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            badge_rect,
+        );
     }
-}
-
-fn render_scrollbar(
-    f: &mut Frame,
-    area: Rect,
-    total_lines: u16,
-    visible_lines: u16,
-    scroll_top: u16,
-) {
-    let h = area.height as usize;
-    if h == 0 || total_lines <= visible_lines {
-        return;
-    }
-    let max_scroll = (total_lines - visible_lines) as usize;
-    let thumb_size = ((visible_lines as usize * h) / total_lines as usize)
-        .max(1)
-        .min(h);
-    let track_space = h.saturating_sub(thumb_size);
-    let thumb_top = if max_scroll == 0 {
-        0
-    } else {
-        (scroll_top as usize * track_space) / max_scroll
-    };
-
-    let sb_lines: Vec<Line> = (0..h)
-        .map(|row| {
-            if row >= thumb_top && row < thumb_top + thumb_size {
-                Line::from(Span::styled("█", Style::default().fg(ACCENT_SOFT)))
-            } else {
-                Line::from(Span::styled("│", Style::default().fg(BORDER_DIM)))
-            }
-        })
-        .collect();
-    f.render_widget(Paragraph::new(Text::from(sb_lines)), area);
 }
 
 fn render_watch_bar(f: &mut Frame, area: Rect, app: &App) {
