@@ -1,42 +1,42 @@
-# BOX — Container Deployment Agent
+```text
+ ██████╗  ██████╗ ██╗  ██╗
+ ██╔══██╗██╔═══██╗╚██╗██╔╝
+ ██████╔╝██║   ██║ ╚███╔╝ 
+ ██╔══██╗██║   ██║ ██╔██╗ 
+ ██████╔╝╚██████╔╝██╔╝ ██╗
+ ╚═════╝  ╚═════╝ ╚═╝  ╚═╝
+ Container Deployment Agent • Dockerfile • Compose • Watch • Subagents
+```
 
-**BOX** is a Claude Code-style terminal agent built in Rust for containerizing, building, running, inspecting, and continuously monitoring Docker workloads from your terminal.
+**BOX** is a Claude Code-style terminal agent written in Rust for containerizing, building, running, inspecting, and continuously monitoring Docker and Docker Compose workloads.
 
 ---
 
-## Features
+## Key Features
 
 - **Claude Code-Style TUI (`ratatui` + `crossterm`)**
-  - Top ASCII banner with live workspace path, active LLM provider/model, Docker daemon status, and permission mode.
-  - Real-time **token streaming** for Sarvam AI / OpenAI-compatible SSE and Ollama NDJSON.
-  - **Tree-structured multi-step tool execution** (`Steps (N)` with live `⠋` spinner, `✓`, and `✗` status per step).
-  - Rich **Markdown renderer** supporting headings, bold, nested inline code, bullet lists, blockquotes (`▎`), horizontal rules, syntax-highlighted `Dockerfile`/`bash` code blocks, and box-drawn Unicode tables.
+  - Warm sunset-gradient `BOX` ASCII banner with live workspace path, active LLM provider/model, Docker daemon status, and permission mode.
+  - Real-time **token streaming** (Sarvam AI / OpenAI-compatible SSE & Ollama NDJSON) and shimmering active status indicator.
+  - **Tree-structured `Steps (N)` view** with live `⠋` spinners, `✓` / `✗` badges, and per-step elapsed duration (`(1.4s)`).
+  - Rich **Markdown renderer**: headings, bold, `*italic*`, nested inline code, bullet lists, blockquotes (`▎`), horizontal rules, syntax-highlighted `Dockerfile`/`bash` code blocks, and Unicode box-drawn tables.
+  - **Multi-line copy & paste**: bracketed paste (`EnableBracketedPaste`) for multi-line prompts + `/copy` (`Ctrl+Y`) to copy the latest response to clipboard.
   - Scrollable **slash-command (`/`)** and **`@file`** autocomplete popups.
-- **Permission Modes (`Shift+Tab` or `/mode`)**
-  - **`Auto`**: Runs read-only, build, run, and test tools automatically; prompts `[y/N]` before `docker_remove`.
-  - **`Ask`**: Prompts `[y/N]` before *any* mutating or execution tool (`write_dockerfile`, `docker_build`, `docker_test`, `docker_run`, `docker_stop`, `docker_remove`).
-  - **`Plan (Read-Only)`**: Blocks all mutating/execution tools; only read-only inspection tools are permitted.
+- **Parallel Subagents & Watch Subagent (`spawn_subagent`)**
+  - Master Agent can delegate tasks to isolated subagents (`role`, `task`, `subdir?`, `read_only?`), running up to **3 subagents in parallel** (`tokio::sync::Semaphore` + `join_all`) with a 6-step cap and depth-1 safety (no recursive spawning).
+  - Dedicated **`subagent[watcher]`** investigates `/watch` crash/restart/unhealthy alerts in isolation and hands a structured **Incident Report** back to the Master Agent without polluting the main context.
 - **Continuous Container Watch (`/watch` & `docker_watch`)**
   - Polls `docker inspect` + `docker stats --no-stream` every **2 seconds** locally (zero LLM tokens while healthy).
-  - Displays a live status bar above the prompt (`◉ Watching <container> • running • CPU ... • Mem ...`).
-  - Automatically wakes the agent with the exit code and recent logs if the container crashes, restarts, or becomes `unhealthy`, and auto-clears if the container is removed.
-- **Multi-Turn Memory & Persistent Sessions (`/new`, `/resume`)**
-  - Keeps full conversation and tool-call context across turns.
-  - Auto-saves sessions to `~/.local/share/box/sessions/<id>.json` so you can switch and resume conversations anytime.
-- **Context & Token Usage (`/context` & `ctx: %` pill)**
-  - Live `ctx: X.X%` indicator in the bottom status bar (amber at 70%+, red at 90%+).
-  - Dismissible `/context` modal (`Esc` to close) showing capacity gauge, message breakdown, last-turn tokens, and cumulative session usage.
-
----
-
-## Prerequisites
-
-- **Rust** (1.85+ / Edition 2024) & **Cargo**
-- **Docker** daemon running locally (`docker info` succeeds)
-- An LLM backend:
-  - **Sarvam AI** (`SARVAM_API_KEY`),
-  - **OpenAI-compatible API** (`BOX_API_KEY` or `OPENAI_API_KEY`), or
-  - **Local Ollama** (`ollama` running on `http://127.0.0.1:11434`)
+  - Live watch bar above the prompt with a **pulsing heartbeat (`◉`/`◎`)** and **real-time CPU sparkline (`▁▂▃▄▅▆▇█`)**.
+  - Auto-clears cleanly if the watched container is removed.
+- **Permission Modes (`Shift+Tab` or `/mode`) & Safety Gate**
+  - **`Auto`**: Runs read-only, build, run, exec, and test tools automatically; prompts `[y/N]` before destructive actions (`docker_remove`, `docker_prune`, `docker_compose_down -v`).
+  - **`Ask`**: Prompts `[y/N]` before *any* mutating or execution tool.
+  - **`Plan (Read-Only)`**: Blocks all mutating/execution tools; only read-only inspection tools are permitted.
+- **Memory, Compaction & Self-Update**
+  - Persistent multi-turn sessions saved to `~/.local/share/box/sessions/<id>.json` (`/new`, `/resume`).
+  - `/compact [focus]` summarizes older turns to free context window space.
+  - `/context` modal (`Esc` to close) + live `ctx: X.X%` pill in the status bar.
+  - `/update` pulls & rebuilds (or re-runs `install.sh`) right from inside BOX.
 
 ---
 
@@ -44,7 +44,7 @@
 
 ### One-Line Install (Linux)
 
-Downloads the latest prebuilt release binary (or builds from source if needed) and installs to `~/.local/bin/box`:
+Installs to `~/.local/bin/box` (uses prebuilt GitHub Release binary if available, or builds from source):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/parameters-tools/box/main/install.sh | bash
@@ -68,13 +68,13 @@ box /path/to/your-project
 
 ## LLM Backend Configuration
 
-### Easiest: Interactive `/setup`
+### Interactive Setup (`/setup`)
 
-Inside BOX, run **`/setup`** to pick a provider preset (**Sarvam AI**, **OpenAI**, **Groq**, **OpenRouter**, **Ollama**, or **Custom**), enter your API key, and save it to `~/.config/box/config.json` (`0600` permissions).
+Run **`/setup`** inside BOX to pick a provider preset (**Sarvam AI**, **OpenAI**, **Groq**, **OpenRouter**, **Ollama**, or **Custom**), enter your API key, and save it to `~/.config/box/config.json` (`0600` permissions).
 
-### Or via Environment Variables
+### Environment Variables Fallback
 
-BOX auto-detects saved config first, then falls back to environment variables:
+If `~/.config/box/config.json` is not present, BOX checks environment variables in this order:
 
 | Priority | Provider | Environment Variables | Defaults |
 | :--- | :--- | :--- | :--- |
@@ -93,17 +93,20 @@ BOX auto-detects saved config first, then falls back to environment variables:
 | `/dir <path>` | Switch target workspace directory (supports `~/...`) |
 | `/model [name]` | Show active model & list Ollama models, or switch model |
 | `/setup` | Interactive wizard to configure provider, API key, and model |
+| `/update` | Self-update BOX from GitHub |
 | `/mode [auto\|ask\|plan]` | Cycle or set permission mode |
 | `/inspect` | Run `inspect_repo` directly on the active workspace |
-| `/watch <container>` | Continuously monitor a container (2s polling + crash auto-alert) |
+| `/watch <container>` | Continuously monitor a container (2s polling + Watch Subagent on failure) |
 | `/unwatch` | Stop watching the active container |
+| `/status` | Display workspace, Docker daemon, and LLM configuration |
 | `/context` | Open the context window & token usage modal (`Esc` to close) |
+| `/compact [focus]` | Summarize older turns to free context window space |
+| `/copy` | Copy the latest BOX response to clipboard |
 | `/new` | Save current session and start a new conversation |
 | `/resume [query]` | Open the saved-sessions picker (or jump to a matching session) |
-| `/status` | Display workspace, Docker daemon, and LLM configuration |
 | `/clear` | Clear the current transcript and conversation memory |
 | `/help` | Show commands and tool summary |
-| `/quit` | Save session and exit BOX |
+| `/exit` | Save session and exit BOX (`/quit` also supported) |
 
 ### Keyboard Shortcuts
 
@@ -113,29 +116,37 @@ BOX auto-detects saved config first, then falls back to environment variables:
 | `Tab` | Apply `/` command or `@file` autocomplete |
 | `Shift+Tab` | Cycle permission mode (`Auto` → `Ask` → `Plan`) |
 | `Ctrl+J` / `Shift+Enter` | Insert newline in prompt |
+| `Ctrl+Y` | Copy latest BOX response to clipboard |
+| `Ctrl+U` | Clear input box |
 | `Up` / `Down` | Navigate autocomplete menu or input history |
 | `PgUp` / `PgDn` / Mouse Wheel | Scroll transcript feed |
 | `Esc` | Cancel active agent run / close modal / clear input |
-| `Ctrl+C` | Cancel active task, save session, and quit |
+| `Ctrl+C` | Cancel active task, save session, and exit |
 
 ---
 
-## Focused Tools (12)
+## Focused Tools (18)
 
 | Tool | Access | Purpose |
 | :--- | :--- | :--- |
-| `inspect_repo` | Read-only | Lists workspace files and reads key manifests (`Dockerfile`, `Cargo.toml`, `package.json`, `pyproject.toml`, `requirements.txt`, `go.mod`) |
+| `inspect_repo` | Read-only | Lists workspace files and reads manifests (`Dockerfile`, `Cargo.toml`, `package.json`, `pyproject.toml`, `requirements.txt`, `go.mod`, `docker-compose.yml`) |
 | `read_file` | Read-only | Reads a workspace-relative file (blocks `..` path traversal) |
 | `docker_list` | Read-only | Lists local Docker images (`docker images`) and containers (`docker ps -a`) |
-| `docker_inspect` | Read-only | Inspects container state, health, ports, networks, mounts, live CPU/mem stats, recent logs, and env vars (automatically masks `*KEY*`, `*SECRET*`, `*TOKEN*`, `*PASS*`, `*AUTH*`) |
+| `docker_inspect` | Read-only | Inspects container state, health, ports, networks, mounts, live stats, logs, and env vars (masks `*KEY*`, `*SECRET*`, `*TOKEN*`, `*PASS*`, `*AUTH*`) |
 | `docker_disk_usage` | Read-only | Reports Docker disk usage across images, containers, volumes, and build cache (`docker system df`) |
 | `docker_watch` | Read-only | Starts continuous background monitoring on a container |
-| `write_dockerfile` | Mutating | Writes or updates `Dockerfile` and `.dockerignore` in the workspace |
+| `write_dockerfile` | Mutating | Writes or updates `Dockerfile` and `.dockerignore` |
+| `write_compose` | Mutating | Writes or updates `docker-compose.yml` |
 | `docker_build` | Mutating | Runs `docker build -t <tag> .` and returns build logs |
-| `docker_test` | Mutating | Runs an isolated `--rm` container smoke test (HTTP health probe or CLI command) and cleans up |
+| `docker_test` | Mutating | Runs an isolated `--rm` container smoke test (HTTP health probe or CLI command) |
 | `docker_run` | Mutating | Spawns a detached container (`docker run -d`) with port mapping, restart policy, and env vars |
+| `docker_compose_up` | Mutating | Runs `docker compose up -d --build` and reports service status |
+| `docker_compose_down` | Mutating / Destructive (`-v`) | Stops and removes the Compose stack (prompts `[y/N]` if `volumes: true`) |
+| `docker_exec` | Mutating | Executes a command inside a running container (`docker exec`, 20s timeout) |
 | `docker_stop` | Mutating | Gracefully stops a running container (`docker stop`) |
-| `docker_remove` | Destructive | Removes a Docker image (`docker rmi`) or container (`docker rm`), gated by `[y/N]` confirmation |
+| `docker_remove` | Destructive | Removes a Docker image or container, gated by `[y/N]` confirmation |
+| `docker_prune` | Destructive | Prunes unused Docker `images`, `containers`, `builder`, or `all`, gated by `[y/N]` confirmation |
+| `spawn_subagent` | Delegation | Runs up to 3 isolated subagents in parallel (`role`, `task`, `subdir?`, `read_only?`) |
 
 ---
 
@@ -143,15 +154,20 @@ BOX auto-detects saved config first, then falls back to environment variables:
 
 ```text
 box/
+├── .github/workflows/
+│   ├── ci.yml        # Automated cargo test + release build on main
+│   └── release.yml   # Publishes box-linux-x86_64.tar.gz on v* tags
 ├── Cargo.toml
+├── install.sh        # One-line Linux installer (~/.local/bin/box)
 ├── README.md
 └── src/
-    ├── main.rs       # Terminal setup/teardown, async event loop, keybindings
-    ├── app.rs        # Application state, session/watch orchestration, context stats
-    ├── agent.rs      # Streaming LLM client (Sarvam AI, OpenAI-compat, Ollama) & tool loop
-    ├── tools.rs      # 12 focused workspace & Docker tools + watch probes
-    ├── ui.rs         # Ratatui rendering, Markdown/table/code-block renderer, modals
+    ├── main.rs       # Terminal setup/teardown, bracketed paste, async event loop
+    ├── app.rs        # State, watch loop, /compact, /update, /copy, context stats
+    ├── agent.rs      # Streaming LLM client, parallel subagents, Watch Subagent
+    ├── tools.rs      # 18 focused workspace & Docker tools + watch probes
+    ├── ui.rs         # Ratatui rendering, gradient banner, shimmer, Markdown/tables, modals
     ├── commands.rs   # Slash-command registry & prefix matching
+    ├── config.rs     # Provider presets & ~/.config/box/config.json persistence
     └── sessions.rs   # JSON session persistence (~/.local/share/box/sessions/)
 ```
 
