@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::agent::{AgentConfig, AgentUpdate, TokenUsage, list_ollama_models, run_agent_task};
+use crate::agent::{
+    AgentConfig, AgentUpdate, TokenUsage, list_ollama_models, run_agent_task, run_compact_task,
+};
 use crate::commands::matching_commands;
 use crate::config::{ALL_PRESETS, ProviderPreset, SavedConfig, save_config};
 use crate::sessions::{SessionData, list_sessions, new_session_id, now_epoch_secs, save_session};
@@ -595,6 +597,32 @@ impl App {
             "/context" => {
                 self.show_context_modal = true;
             }
+            "/compact" => {
+                if self.chat_history.len() <= 3 {
+                    self.push_feed(
+                        FeedKind::Info,
+                        "Conversation is already compact",
+                        Some("Nothing older to summarize yet.".to_string()),
+                    );
+                    return;
+                }
+                if self.is_busy {
+                    self.cancel_task();
+                }
+                let (cancel_tx, cancel_rx) = oneshot::channel();
+                self.cancel_tx = Some(cancel_tx);
+                self.is_busy = true;
+                self.status_label = "Compacting context…".to_string();
+                self.task_started_at = Some(Instant::now());
+
+                let config = self.agent_config.clone();
+                let history = self.chat_history.clone();
+                let focus = arg.to_string();
+                let tx = self.event_tx.clone();
+                tokio::spawn(async move {
+                    run_compact_task(config, history, focus, tx, cancel_rx).await;
+                });
+            }
             "/new" => {
                 self.save_current_session();
                 self.session_id = new_session_id();
@@ -952,6 +980,21 @@ impl App {
             }
             AgentUpdate::HistoryUpdated(hist) => {
                 self.chat_history = hist;
+            }
+            AgentUpdate::Compacted {
+                new_history,
+                summary,
+                before_msgs,
+                after_msgs,
+            } => {
+                self.chat_history = new_history;
+                self.last_usage = None;
+                self.push_feed(
+                    FeedKind::Success,
+                    format!("Compacted context ({before_msgs} → {after_msgs} messages)"),
+                    Some(summary),
+                );
+                self.save_current_session();
             }
             AgentUpdate::Usage(u) => {
                 self.total_usage.prompt_tokens += u.prompt_tokens;

@@ -162,6 +162,12 @@ pub enum AgentUpdate {
     },
     AssistantReply(String),
     HistoryUpdated(Vec<Value>),
+    Compacted {
+        new_history: Vec<Value>,
+        summary: String,
+        before_msgs: usize,
+        after_msgs: usize,
+    },
     Error(String),
     Cancelled,
     Finished,
@@ -459,6 +465,118 @@ pub async fn run_agent_task(
     let _ = tx.send(AgentUpdate::Error(
         "Reached maximum agent steps (10) without finishing.".to_string(),
     ));
+    let _ = tx.send(AgentUpdate::Finished);
+}
+
+pub async fn run_compact_task(
+    config: AgentConfig,
+    history: Vec<Value>,
+    focus: String,
+    tx: mpsc::UnboundedSender<AgentUpdate>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    let before_msgs = history.len();
+    if before_msgs <= 3 {
+        let _ = tx.send(AgentUpdate::Error(
+            "Conversation is already compact (nothing older to summarize).".to_string(),
+        ));
+        let _ = tx.send(AgentUpdate::Finished);
+        return;
+    }
+
+    let _ = tx.send(AgentUpdate::Status(
+        "Compacting conversation history…".to_string(),
+        0.5,
+    ));
+
+    // Keep system prompt (index 0) and the last 2 messages intact; summarize the middle.
+    let split_at = before_msgs.saturating_sub(2);
+    let middle = &history[1..split_at];
+    let mut transcript = String::new();
+    for m in middle {
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("unknown");
+        let content = m
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .trim();
+        if !content.is_empty() {
+            let clipped: String = content.chars().take(600).collect();
+            transcript.push_str(&format!("[{role}]: {clipped}\n"));
+        } else if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+            let names: Vec<&str> = tcs
+                .iter()
+                .filter_map(|tc| tc.pointer("/function/name").and_then(|n| n.as_str()))
+                .collect();
+            transcript.push_str(&format!("[assistant tool_calls]: {}\n", names.join(", ")));
+        }
+    }
+
+    let focus_note = if focus.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\nFocus especially on: {}", focus.trim())
+    };
+
+    let compact_prompt = format!(
+        "Summarize the following deployment conversation concisely so the agent can continue seamlessly. \
+         Preserve exact file paths, Dockerfile/compose decisions, image tags, container names, ports, and any remaining issues.{focus_note}\n\n\
+         {transcript}"
+    );
+
+    let compact_messages = vec![
+        json!({
+            "role": "system",
+            "content": "You produce crisp, factual technical summaries of Docker deployment sessions."
+        }),
+        json!({ "role": "user", "content": compact_prompt }),
+    ];
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(AgentUpdate::Error(format!("HTTP client error: {e}")));
+            let _ = tx.send(AgentUpdate::Finished);
+            return;
+        }
+    };
+
+    let empty_tools = json!([]);
+    let (quiet_tx, _quiet_rx) = mpsc::unbounded_channel();
+    let res = tokio::select! {
+        r = call_llm(&client, &config, &compact_messages, &empty_tools, &quiet_tx) => r,
+        _ = &mut cancel_rx => {
+            let _ = tx.send(AgentUpdate::Cancelled);
+            let _ = tx.send(AgentUpdate::Finished);
+            return;
+        }
+    };
+
+    match res {
+        Ok(msg) => {
+            let summary = extract_assistant_text(&msg);
+            let mut new_history = vec![json!({ "role": "system", "content": SYSTEM_PROMPT })];
+            new_history.push(json!({
+                "role": "assistant",
+                "content": format!("Compacted session summary:\n{summary}")
+            }));
+            new_history.extend(history[split_at..].iter().cloned());
+            let after_msgs = new_history.len();
+
+            let _ = tx.send(AgentUpdate::Compacted {
+                new_history,
+                summary,
+                before_msgs,
+                after_msgs,
+            });
+        }
+        Err(e) => {
+            let _ = tx.send(AgentUpdate::Error(format!("Compact failed: {e}")));
+        }
+    }
     let _ = tx.send(AgentUpdate::Finished);
 }
 

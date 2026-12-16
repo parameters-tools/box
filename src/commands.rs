@@ -52,6 +52,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Show context window & token usage",
     },
     SlashCommand {
+        name: "/compact",
+        usage: "/compact [focus]",
+        description: "Summarize older turns to free context window space",
+    },
+    SlashCommand {
         name: "/new",
         usage: "/new",
         description: "Start a new conversation (saves current session)",
