@@ -1174,6 +1174,10 @@ pub struct ContextStats {
     pub user_msgs: usize,
     pub assistant_msgs: usize,
     pub tool_msgs: usize,
+    pub system_tools_tokens: u64,
+    pub convo_tokens: u64,
+    pub tool_output_tokens: u64,
+    pub free_tokens: u64,
     pub est_history_tokens: u64,
     pub active_tokens: u64,
     pub ctx_limit: u64,
@@ -1182,29 +1186,59 @@ pub struct ContextStats {
 
 pub fn compute_context_stats(history: &[Value], last: Option<&TokenUsage>) -> ContextStats {
     const CTX_LIMIT: u64 = 128_000;
+    const BASE_TOOLS_TOKENS: u64 = 2_200; // ~22 tool schemas + system prompt baseline
+
     let mut user_msgs = 0usize;
     let mut assistant_msgs = 0usize;
     let mut tool_msgs = 0usize;
-    let mut history_chars = 0usize;
+    let mut sys_chars = 0usize;
+    let mut convo_chars = 0usize;
+    let mut tool_chars = 0usize;
 
     for m in history {
-        history_chars += m.to_string().len();
+        let len = m.to_string().len();
         match m.get("role").and_then(|r| r.as_str()).unwrap_or("") {
-            "user" => user_msgs += 1,
-            "assistant" => assistant_msgs += 1,
-            "tool" => tool_msgs += 1,
+            "system" => sys_chars += len,
+            "user" => {
+                user_msgs += 1;
+                convo_chars += len;
+            }
+            "assistant" => {
+                assistant_msgs += 1;
+                convo_chars += len;
+            }
+            "tool" => {
+                tool_msgs += 1;
+                tool_chars += len;
+            }
             _ => {}
         }
     }
 
-    let est_history_tokens = (history_chars / 4) as u64;
+    let mut system_tools_tokens = ((sys_chars / 4) as u64).max(BASE_TOOLS_TOKENS);
+    let convo_tokens = (convo_chars / 4) as u64;
+    let tool_output_tokens = (tool_chars / 4) as u64;
+    let est_history_tokens = system_tools_tokens + convo_tokens + tool_output_tokens;
     let active_tokens = last.map(|u| u.total_tokens).unwrap_or(est_history_tokens);
+
+    if let Some(u) = last {
+        let accounted = convo_tokens + tool_output_tokens;
+        if u.total_tokens > accounted {
+            system_tools_tokens = u.total_tokens - accounted;
+        }
+    }
+
+    let free_tokens = CTX_LIMIT.saturating_sub(active_tokens);
     let pct = ((active_tokens as f64 / CTX_LIMIT as f64) * 100.0).clamp(0.0, 100.0);
 
     ContextStats {
         user_msgs,
         assistant_msgs,
         tool_msgs,
+        system_tools_tokens,
+        convo_tokens,
+        tool_output_tokens,
+        free_tokens,
         est_history_tokens,
         active_tokens,
         ctx_limit: CTX_LIMIT,

@@ -764,9 +764,17 @@ fn render_setup_modal(f: &mut Frame, area: Rect, wizard: &crate::app::SetupWizar
     }
 }
 
+fn fmt_k_tokens(tokens: u64) -> String {
+    if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        format!("{tokens}")
+    }
+}
+
 fn render_context_modal(f: &mut Frame, area: Rect, app: &App) {
-    let width = area.width.min(68).max(42);
-    let height = 14u16;
+    let width = area.width.min(72).max(46);
+    let height = 17u16;
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
     let modal = Rect::new(x, y, width, height);
@@ -786,10 +794,62 @@ fn render_context_modal(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(block, modal);
 
     let stats = crate::app::compute_context_stats(&app.chat_history, app.last_usage.as_ref());
-    let bar_w = (inner.width as usize).saturating_sub(6).min(34).max(12);
-    let filled = ((stats.pct / 100.0) * bar_w as f64).round() as usize;
-    let filled_bar = "█".repeat(filled.min(bar_w));
-    let empty_bar = "░".repeat(bar_w.saturating_sub(filled));
+    let cyan = Color::Rgb(56, 189, 248);
+
+    // 40-block (2 rows x 20 cols) Claude Code-style segmented context grid
+    const TOTAL_CELLS: usize = 40;
+    const COLS: usize = 20;
+    let limit = stats.ctx_limit.max(1) as f64;
+    let mut sys_cells = ((stats.system_tools_tokens as f64 / limit) * TOTAL_CELLS as f64).round() as usize;
+    if stats.system_tools_tokens > 0 && sys_cells == 0 {
+        sys_cells = 1;
+    }
+    let mut convo_cells = ((stats.convo_tokens as f64 / limit) * TOTAL_CELLS as f64).round() as usize;
+    if stats.convo_tokens > 0 && convo_cells == 0 {
+        convo_cells = 1;
+    }
+    let mut tool_cells = ((stats.tool_output_tokens as f64 / limit) * TOTAL_CELLS as f64).round() as usize;
+    if stats.tool_output_tokens > 0 && tool_cells == 0 {
+        tool_cells = 1;
+    }
+    let used_cells = (sys_cells + convo_cells + tool_cells).min(TOTAL_CELLS);
+    if sys_cells + convo_cells + tool_cells > TOTAL_CELLS {
+        let excess = (sys_cells + convo_cells + tool_cells) - TOTAL_CELLS;
+        sys_cells = sys_cells.saturating_sub(excess);
+    }
+
+    let mut grid_cells: Vec<Span<'static>> = Vec::with_capacity(TOTAL_CELLS);
+    for idx in 0..TOTAL_CELLS {
+        if idx < sys_cells {
+            grid_cells.push(Span::styled("■ ", Style::default().fg(ACCENT)));
+        } else if idx < sys_cells + convo_cells {
+            grid_cells.push(Span::styled("■ ", Style::default().fg(ACCENT_SOFT)));
+        } else if idx < used_cells {
+            grid_cells.push(Span::styled("■ ", Style::default().fg(cyan)));
+        } else {
+            grid_cells.push(Span::styled("□ ", Style::default().fg(BORDER_DIM)));
+        }
+    }
+
+    let mut row1 = vec![Span::raw("  ")];
+    row1.extend(grid_cells[..COLS].iter().cloned());
+    row1.push(Span::styled(
+        format!("  {:.1}% used", stats.pct),
+        Style::default()
+            .fg(ACCENT_SOFT)
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    let mut row2 = vec![Span::raw("  ")];
+    row2.extend(grid_cells[COLS..].iter().cloned());
+    row2.push(Span::styled(
+        format!(
+            "  {} / {}",
+            fmt_k_tokens(stats.active_tokens),
+            fmt_k_tokens(stats.ctx_limit)
+        ),
+        Style::default().fg(TEXT_PRIMARY),
+    ));
 
     let last_turn = if let Some(u) = &app.last_usage {
         format!(
@@ -816,23 +876,29 @@ fn render_context_modal(f: &mut Frame, area: Rect, app: &App) {
             ),
         ]),
         Line::from(""),
+        Line::from(row1),
+        Line::from(row2),
+        Line::from(""),
         Line::from(vec![
-            Span::styled("  [", Style::default().fg(BORDER_DIM)),
-            Span::styled(filled_bar, Style::default().fg(ACCENT)),
-            Span::styled(empty_bar, Style::default().fg(BORDER_DIM)),
-            Span::styled("] ", Style::default().fg(BORDER_DIM)),
+            Span::styled("  ■ ", Style::default().fg(ACCENT)),
             Span::styled(
-                format!("{:.1}%", stats.pct),
-                Style::default()
-                    .fg(ACCENT_SOFT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("  Capacity   ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(
-                format!("{} / {} tokens", stats.active_tokens, stats.ctx_limit),
+                format!("Sys/Tools {}   ", fmt_k_tokens(stats.system_tools_tokens)),
                 Style::default().fg(TEXT_PRIMARY),
+            ),
+            Span::styled("■ ", Style::default().fg(ACCENT_SOFT)),
+            Span::styled(
+                format!("Chat {}   ", fmt_k_tokens(stats.convo_tokens)),
+                Style::default().fg(TEXT_PRIMARY),
+            ),
+            Span::styled("■ ", Style::default().fg(cyan)),
+            Span::styled(
+                format!("Tools {}   ", fmt_k_tokens(stats.tool_output_tokens)),
+                Style::default().fg(TEXT_PRIMARY),
+            ),
+            Span::styled("□ ", Style::default().fg(BORDER_DIM)),
+            Span::styled(
+                format!("Free {}", fmt_k_tokens(stats.free_tokens)),
+                Style::default().fg(TEXT_MUTED),
             ),
         ]),
         Line::from(Span::styled(
@@ -867,7 +933,7 @@ fn render_context_modal(f: &mut Frame, area: Rect, app: &App) {
         ]),
         Line::from(""),
         Line::from(Span::styled(
-            "  Esc / Enter to close  •  /clear or /new to reset",
+            "  Esc / Enter to close  •  /compact or /new to free space",
             Style::default().fg(TEXT_MUTED),
         )),
     ];
