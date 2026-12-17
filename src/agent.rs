@@ -827,8 +827,26 @@ pub async fn run_compact_task(
         0.5,
     ));
 
-    // Keep system prompt (index 0) and the last 2 messages intact; summarize the middle.
-    let split_at = before_msgs.saturating_sub(2);
+    // Keep system prompt (index 0) and the latest complete user turn intact; summarize earlier turns.
+    let mut split_at = history
+        .iter()
+        .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .unwrap_or_else(|| before_msgs.saturating_sub(2));
+    if split_at <= 1 {
+        let _ = tx.send(AgentUpdate::Error(
+            "Conversation has only one turn — nothing older to compact yet.".to_string(),
+        ));
+        let _ = tx.send(AgentUpdate::Finished);
+        return;
+    }
+    while split_at < before_msgs
+        && history[split_at]
+            .get("role")
+            .and_then(|r| r.as_str())
+            == Some("tool")
+    {
+        split_at += 1;
+    }
     let middle = &history[1..split_at];
     let mut transcript = String::new();
     for m in middle {
@@ -1034,12 +1052,14 @@ async fn call_llm(
     match config.provider {
         LlmProvider::Ollama => {
             let url = format!("{}/api/chat", config.base_url.trim_end_matches('/'));
-            let payload = json!({
+            let mut payload = json!({
                 "model": config.model,
                 "messages": messages,
-                "tools": tools,
                 "stream": true
             });
+            if !tools.as_array().is_some_and(|a| a.is_empty()) {
+                payload["tools"] = tools.clone();
+            }
             let mut resp = client
                 .post(&url)
                 .json(&payload)
@@ -1113,13 +1133,15 @@ async fn call_llm(
             Ok(msg)
         }
         LlmProvider::SarvamAi | LlmProvider::OpenAiCompat => {
-            let payload = json!({
+            let mut payload = json!({
                 "model": config.model,
                 "messages": messages,
-                "tools": tools,
                 "stream": true,
                 "stream_options": { "include_usage": true }
             });
+            if !tools.as_array().is_some_and(|a| a.is_empty()) {
+                payload["tools"] = tools.clone();
+            }
             let mut req = client.post(&config.base_url).json(&payload);
             if let Some(key) = &config.api_key {
                 req = req.bearer_auth(key);
