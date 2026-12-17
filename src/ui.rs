@@ -39,7 +39,7 @@ const ASCII_BOX: &[&str] = &[
     " ╚═════╝  ╚═════╝ ╚═╝  ╚═╝",
 ];
 
-pub fn render(f: &mut Frame, app: &App) {
+pub fn render(f: &mut Frame, app: &mut App) {
     let area = f.area();
 
     let inner_width = area.width.saturating_sub(6).max(10) as usize;
@@ -412,7 +412,7 @@ fn render_cpu_sparkline(history: &[f64]) -> String {
 }
 
 fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
-    let stats = crate::app::compute_context_stats(&app.chat_history, app.last_usage.as_ref());
+    let stats = &app.cached_context_stats;
     let ctx_color = if stats.pct >= 90.0 {
         ERROR
     } else if stats.pct >= 70.0 {
@@ -793,7 +793,7 @@ fn render_context_modal(f: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(modal);
     f.render_widget(block, modal);
 
-    let stats = crate::app::compute_context_stats(&app.chat_history, app.last_usage.as_ref());
+    let stats = &app.cached_context_stats;
     let cyan = Color::Rgb(56, 189, 248);
 
     // 40-block (2 rows x 20 cols) Claude Code-style segmented context grid

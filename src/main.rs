@@ -81,9 +81,13 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
 
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(80));
+    let mut needs_redraw = true;
 
     loop {
-        terminal.draw(|f| ui::render(f, &app))?;
+        if needs_redraw {
+            terminal.draw(|f| ui::render(f, &mut app))?;
+            needs_redraw = false;
+        }
 
         if app.should_quit {
             break;
@@ -93,27 +97,36 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
             _ = tick.tick() => {
                 if app.is_busy || app.watch_state.is_some() {
                     app.spinner_tick = app.spinner_tick.wrapping_add(1);
+                    needs_redraw = true;
                 }
             }
             Some(upd) = event_rx.recv() => {
                 app.handle_update(upd);
+                needs_redraw = true;
             }
             Some(Ok(ev)) = term_events.next() => {
                 match ev {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         handle_key(&mut app, key);
+                        needs_redraw = true;
                     }
                     Event::Paste(text) => {
                         handle_paste(&mut app, &text);
+                        needs_redraw = true;
                     }
                     Event::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::ScrollUp => {
                             app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(3);
+                            needs_redraw = true;
                         }
                         MouseEventKind::ScrollDown => {
                             app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
+                            needs_redraw = true;
                         }
                         _ => {}
+                    }
+                    Event::Resize(_, _) => {
+                        needs_redraw = true;
                     }
                     _ => {}
                 }

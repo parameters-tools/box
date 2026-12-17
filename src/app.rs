@@ -166,6 +166,9 @@ pub struct App {
     pub chat_history: Vec<Value>,
     pub last_usage: Option<TokenUsage>,
     pub total_usage: TokenUsage,
+    pub cached_context_stats: ContextStats,
+    pub cached_files: Vec<String>,
+    pub cached_files_at: Option<Instant>,
     pub resume_picker: Option<ResumePickerState>,
     pub pending_confirm: Option<ConfirmPrompt>,
     pub show_context_modal: bool,
@@ -225,6 +228,9 @@ impl App {
             chat_history: Vec::new(),
             last_usage: None,
             total_usage: TokenUsage::default(),
+            cached_context_stats: compute_context_stats(&[], None),
+            cached_files: Vec::new(),
+            cached_files_at: None,
             resume_picker: None,
             pending_confirm: None,
             show_context_modal: false,
@@ -384,8 +390,18 @@ impl App {
         true
     }
 
+    pub fn refresh_context_stats(&mut self) {
+        self.cached_context_stats =
+            compute_context_stats(&self.chat_history, self.last_usage.as_ref());
+    }
+
+    pub fn invalidate_file_cache(&mut self) {
+        self.cached_files.clear();
+        self.cached_files_at = None;
+    }
+
     /// Return `(prefix_start_byte, matching_relative_paths)` when typing `@...` before cursor.
-    pub fn matching_at_files(&self) -> Option<(usize, Vec<String>)> {
+    pub fn matching_at_files(&mut self) -> Option<(usize, Vec<String>)> {
         let before = &self.input[..self.cursor];
         let at_idx = before.rfind('@')?;
         // Ensure '@' is at start or preceded by whitespace
@@ -397,10 +413,19 @@ impl App {
             return None;
         }
         let q = query.to_lowercase();
-        let all = list_workspace_files(&self.workspace, 2, 120);
-        let filtered: Vec<String> = all
-            .into_iter()
+        let stale = self
+            .cached_files_at
+            .map(|t| t.elapsed() > std::time::Duration::from_secs(3))
+            .unwrap_or(true);
+        if stale {
+            self.cached_files = list_workspace_files(&self.workspace, 2, 120);
+            self.cached_files_at = Some(Instant::now());
+        }
+        let filtered: Vec<String> = self
+            .cached_files
+            .iter()
             .filter(|f| q.is_empty() || f.to_lowercase().contains(&q))
+            .cloned()
             .collect();
         if filtered.is_empty() {
             None
@@ -474,6 +499,7 @@ impl App {
                 match std::fs::canonicalize(&resolved) {
                     Ok(p) if p.is_dir() => {
                         self.workspace = p.clone();
+                        self.invalidate_file_cache();
                         self.push_feed(
                             FeedKind::Success,
                             format!("Switched workspace to {}", p.display()),
@@ -667,6 +693,7 @@ impl App {
                 self.chat_history.clear();
                 self.last_usage = None;
                 self.total_usage = TokenUsage::default();
+                self.refresh_context_stats();
                 self.feed.clear();
                 self.scroll_from_bottom = 0;
                 self.push_feed(
@@ -711,6 +738,7 @@ impl App {
                 self.chat_history.clear();
                 self.last_usage = None;
                 self.total_usage = TokenUsage::default();
+                self.refresh_context_stats();
                 self.session_title.clear();
                 self.feed.clear();
                 self.scroll_from_bottom = 0;
@@ -770,8 +798,11 @@ impl App {
         self.session_title = data.title.clone();
         if data.workspace.is_dir() {
             self.workspace = data.workspace;
+            self.invalidate_file_cache();
         }
         self.chat_history = data.messages;
+        self.last_usage = None;
+        self.refresh_context_stats();
         self.feed = data.feed;
         self.scroll_from_bottom = 0;
         self.push_feed(
@@ -1053,6 +1084,7 @@ impl App {
             }
             AgentUpdate::HistoryUpdated(hist) => {
                 self.chat_history = hist;
+                self.refresh_context_stats();
             }
             AgentUpdate::Compacted {
                 new_history,
@@ -1062,6 +1094,7 @@ impl App {
             } => {
                 self.chat_history = new_history;
                 self.last_usage = None;
+                self.refresh_context_stats();
                 self.push_feed(
                     FeedKind::Success,
                     format!("Compacted context ({before_msgs} → {after_msgs} messages)"),
@@ -1074,6 +1107,7 @@ impl App {
                 self.total_usage.completion_tokens += u.completion_tokens;
                 self.total_usage.total_tokens += u.total_tokens;
                 self.last_usage = Some(u);
+                self.refresh_context_stats();
             }
             AgentUpdate::StartWatch(container) => {
                 self.start_watch(container);
@@ -1184,6 +1218,27 @@ pub struct ContextStats {
     pub pct: f64,
 }
 
+fn estimate_json_char_len(val: &Value) -> usize {
+    match val {
+        Value::Null => 4,
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(_) => 6,
+        Value::String(s) => s.len() + 2,
+        Value::Array(arr) => arr.iter().map(estimate_json_char_len).sum::<usize>() + 2,
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| k.len() + 4 + estimate_json_char_len(v))
+            .sum::<usize>()
+            + 2,
+    }
+}
+
 pub fn compute_context_stats(history: &[Value], last: Option<&TokenUsage>) -> ContextStats {
     const CTX_LIMIT: u64 = 128_000;
     const BASE_TOOLS_TOKENS: u64 = 2_200; // ~22 tool schemas + system prompt baseline
@@ -1196,7 +1251,7 @@ pub fn compute_context_stats(history: &[Value], last: Option<&TokenUsage>) -> Co
     let mut tool_chars = 0usize;
 
     for m in history {
-        let len = m.to_string().len();
+        let len = estimate_json_char_len(m);
         match m.get("role").and_then(|r| r.as_str()).unwrap_or("") {
             "system" => sys_chars += len,
             "user" => {
