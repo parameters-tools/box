@@ -95,6 +95,22 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
 
         tokio::select! {
             _ = tick.tick() => {
+                if let Some(t) = &app.toast {
+                    if std::time::Instant::now() >= t.expires_at {
+                        app.toast = None;
+                        needs_redraw = true;
+                    }
+                }
+                if let Some(m) = &app.containers_modal {
+                    let due = !m.loading
+                        && m.peek_title.is_none()
+                        && m.last_refreshed
+                            .map(|t| t.elapsed() >= Duration::from_secs(3))
+                            .unwrap_or(false);
+                    if due {
+                        app.refresh_containers_modal();
+                    }
+                }
                 if app.is_busy || app.watch_state.is_some() {
                     app.spinner_tick = app.spinner_tick.wrapping_add(1);
                     needs_redraw = true;
@@ -148,6 +164,11 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    if app.containers_modal.is_some() {
+        handle_containers_key(app, key);
+        return;
+    }
+
     if app.setup_wizard.is_some() {
         handle_setup_key(app, key);
         return;
@@ -190,9 +211,11 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::BackTab => {
             app.permission_mode = app.permission_mode.next();
+            app.show_toast(format!("Mode → {}", app.permission_mode.label()), false);
         }
         KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
             app.permission_mode = app.permission_mode.next();
+            app.show_toast(format!("Mode → {}", app.permission_mode.label()), false);
         }
         KeyCode::Enter => {
             if key.modifiers.contains(KeyModifiers::SHIFT)
@@ -235,8 +258,19 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.copy_last_response();
         }
+        KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.open_containers_modal();
+        }
         KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.show_step_logs = !app.show_step_logs;
+            app.show_toast(
+                if app.show_step_logs {
+                    "Step logs expanded"
+                } else {
+                    "Step logs collapsed"
+                },
+                false,
+            );
         }
         KeyCode::Up => {
             if ac_open {
@@ -369,6 +403,104 @@ fn handle_resume_picker_key(app: &mut App, key: KeyEvent) {
     }
 
     app.resume_picker = Some(picker);
+}
+
+fn handle_containers_key(app: &mut App, key: KeyEvent) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
+        app.containers_modal = None;
+        return;
+    }
+
+    let Some(mut modal) = app.containers_modal.take() else {
+        return;
+    };
+
+    if modal.peek_title.is_some() {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => {
+                modal.peek_title = None;
+                modal.peek_body = None;
+                modal.peek_scroll = 0;
+            }
+            KeyCode::Up => {
+                modal.peek_scroll = modal.peek_scroll.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                modal.peek_scroll = modal.peek_scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                modal.peek_scroll = modal.peek_scroll.saturating_sub(8);
+            }
+            KeyCode::PageDown => {
+                modal.peek_scroll = modal.peek_scroll.saturating_add(8);
+            }
+            _ => {}
+        }
+        app.containers_modal = Some(modal);
+        return;
+    }
+
+    let count = modal.items.len();
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            return;
+        }
+        KeyCode::Up => {
+            if count > 0 {
+                modal.selected = if modal.selected == 0 {
+                    count - 1
+                } else {
+                    modal.selected - 1
+                };
+            }
+        }
+        KeyCode::Down => {
+            if count > 0 {
+                modal.selected = (modal.selected + 1) % count;
+            }
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            app.containers_modal = Some(modal);
+            app.refresh_containers_modal();
+            return;
+        }
+        KeyCode::Char('w') | KeyCode::Char('W') => {
+            if let Some(c) = modal.selected_item().map(|i| i.name.clone()) {
+                app.start_watch(c.clone());
+                app.show_toast(format!("Watching {c}"), false);
+                return;
+            }
+        }
+        KeyCode::Char('l') | KeyCode::Char('L') => {
+            if let Some(c) = modal.selected_item().map(|i| i.name.clone()) {
+                app.containers_modal = Some(modal);
+                app.peek_container_logs(c);
+                return;
+            }
+        }
+        KeyCode::Char('i') | KeyCode::Char('I') => {
+            if let Some(c) = modal.selected_item().map(|i| i.name.clone()) {
+                app.containers_modal = Some(modal);
+                app.peek_container_inspect(c);
+                return;
+            }
+        }
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            if let Some(item) = modal.selected_item() {
+                let name = item.name.clone();
+                if item.running {
+                    app.containers_modal = Some(modal);
+                    app.stop_container_from_modal(name);
+                    return;
+                } else {
+                    app.show_toast(format!("{name} is not running"), false);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    app.containers_modal = Some(modal);
 }
 
 fn handle_confirm_key(app: &mut App, key: KeyEvent) {

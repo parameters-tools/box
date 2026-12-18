@@ -37,6 +37,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Run inspect_repo directly on the workspace",
     },
     SlashCommand {
+        name: "/ps",
+        usage: "/ps",
+        description: "Open live container dashboard (Ctrl+P)",
+    },
+    SlashCommand {
         name: "/watch",
         usage: "/watch <container>",
         description: "Continuously monitor a container & auto-alert on crash",

@@ -19,8 +19,19 @@ const TEXT_MUTED: Color = Color::Rgb(135, 138, 150);
 const BORDER_DIM: Color = Color::Rgb(72, 75, 88);
 const SUCCESS: Color = Color::Rgb(74, 222, 128);
 const ERROR: Color = Color::Rgb(248, 113, 113);
+const AMBER: Color = Color::Rgb(251, 191, 36);
+const CYAN: Color = Color::Rgb(56, 189, 248);
+const LAVENDER: Color = Color::Rgb(192, 132, 252);
 const BG_PANEL: Color = Color::Rgb(26, 28, 34);
 const BG_HIGHLIGHT: Color = Color::Rgb(48, 42, 40);
+
+fn has_modal(app: &App) -> bool {
+    app.resume_picker.is_some()
+        || app.pending_confirm.is_some()
+        || app.show_context_modal
+        || app.setup_wizard.is_some()
+        || app.containers_modal.is_some()
+}
 
 const BANNER_GRADIENT: [Color; 6] = [
     Color::Rgb(251, 191, 36), // Amber Gold
@@ -70,19 +81,10 @@ pub fn render(f: &mut Frame, app: &mut App) {
 
     let ac_matches = matching_commands(&app.input);
     let at_matches = app.matching_at_files();
-    if !ac_matches.is_empty()
-        && app.resume_picker.is_none()
-        && app.pending_confirm.is_none()
-        && !app.show_context_modal
-        && app.setup_wizard.is_none()
-    {
-        render_autocomplete(f, chunks[4], &ac_matches, app.autocomplete_idx);
-    } else if let Some((_, files)) = at_matches {
-        if app.resume_picker.is_none()
-            && app.pending_confirm.is_none()
-            && !app.show_context_modal
-            && app.setup_wizard.is_none()
-        {
+    if !has_modal(app) {
+        if !ac_matches.is_empty() {
+            render_autocomplete(f, chunks[4], &ac_matches, app.autocomplete_idx);
+        } else if let Some((_, files)) = at_matches {
             render_at_autocomplete(f, chunks[4], &files, app.autocomplete_idx);
         }
     }
@@ -101,6 +103,14 @@ pub fn render(f: &mut Frame, app: &mut App) {
 
     if let Some(wizard) = &app.setup_wizard {
         render_setup_modal(f, area, wizard);
+    }
+
+    if let Some(modal) = &app.containers_modal {
+        render_containers_modal(f, area, modal);
+    }
+
+    if let Some(toast) = &app.toast {
+        render_toast(f, area, toast);
     }
 }
 
@@ -244,6 +254,18 @@ fn render_feed_entry(
         FeedKind::StepTree => {
             let count = entry.steps.len();
             let has_logs = entry.steps.iter().any(|s| s.output.is_some());
+            let (mut sub_count, mut plan_count, mut exec_count, mut watch_count) = (0, 0, 0, 0);
+            for s in &entry.steps {
+                if let Some((_, phase)) = parse_subagent_step(&s.name) {
+                    sub_count += 1;
+                    match phase {
+                        Some("plan") => plan_count += 1,
+                        Some("exec") => exec_count += 1,
+                        Some("watch") => watch_count += 1,
+                        _ => {}
+                    }
+                }
+            }
             let mut header_spans = vec![
                 Span::styled(" ● ", Style::default().fg(ACCENT)),
                 Span::styled(
@@ -253,6 +275,28 @@ fn render_feed_entry(
                         .add_modifier(Modifier::BOLD),
                 ),
             ];
+            if sub_count > 0 {
+                header_spans.push(Span::styled(
+                    format!("  • {sub_count} subagent{}", if sub_count == 1 { "" } else { "s" }),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ));
+                let mut parts = Vec::new();
+                if plan_count > 0 {
+                    parts.push(format!("{plan_count} plan"));
+                }
+                if exec_count > 0 {
+                    parts.push(format!("{exec_count} exec"));
+                }
+                if watch_count > 0 {
+                    parts.push(format!("{watch_count} watch"));
+                }
+                if !parts.is_empty() {
+                    header_spans.push(Span::styled(
+                        format!(" ({})", parts.join(" • ")),
+                        Style::default().fg(TEXT_MUTED),
+                    ));
+                }
+            }
             if has_logs {
                 header_spans.push(Span::styled(
                     if show_step_logs {
@@ -274,19 +318,62 @@ fn render_feed_entry(
                     StepStatus::Failed => ("✗", ERROR),
                 };
 
-                let mut spans = vec![
-                    Span::styled(branch, Style::default().fg(BORDER_DIM)),
-                    Span::styled(
-                        format!("{icon} "),
-                        Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{:<18}", step.name),
-                        Style::default()
-                            .fg(ACCENT_SOFT)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ];
+                let mut spans = if let Some((role, phase)) = parse_subagent_step(&step.name) {
+                    let role_color = subagent_role_color(role);
+                    let (phase_label, phase_fg) = match phase {
+                        Some("plan") => (" PLAN ", AMBER),
+                        Some("exec") => (" EXEC ", SUCCESS),
+                        Some("watch") => (" WATCH ", CYAN),
+                        _ => (" TASK ", TEXT_MUTED),
+                    };
+                    let gutter = if step.status == StepStatus::Running {
+                        Span::styled("▎", Style::default().fg(role_color).add_modifier(Modifier::BOLD))
+                    } else {
+                        Span::raw("")
+                    };
+                    let mut s = vec![
+                        Span::styled(branch, Style::default().fg(BORDER_DIM)),
+                        gutter,
+                        Span::styled(
+                            format!("{icon} "),
+                            Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" {role} "),
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(role_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(" "),
+                        Span::styled(
+                            phase_label,
+                            Style::default()
+                                .fg(phase_fg)
+                                .bg(BG_HIGHLIGHT)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw("  "),
+                    ];
+                    if matches!(step.status, StepStatus::Running) && matches!(phase, Some("plan")) {
+                        s.push(Span::styled("plan → review → exec  ", Style::default().fg(TEXT_MUTED)));
+                    }
+                    s
+                } else {
+                    vec![
+                        Span::styled(branch, Style::default().fg(BORDER_DIM)),
+                        Span::styled(
+                            format!("{icon} "),
+                            Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{:<18}", step.name),
+                            Style::default()
+                                .fg(ACCENT_SOFT)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]
+                };
                 if !step.detail.is_empty() {
                     spans.push(Span::styled(
                         step.detail.clone(),
@@ -670,11 +757,7 @@ fn render_input_bar(f: &mut Frame, area: Rect, app: &App) {
             ),
         ]);
         f.render_widget(Paragraph::new(placeholder), inner);
-        if app.resume_picker.is_none()
-            && app.pending_confirm.is_none()
-            && !app.show_context_modal
-            && app.setup_wizard.is_none()
-        {
+        if !has_modal(app) {
             f.set_cursor_position((inner.x + 3, inner.y));
         }
         return;
@@ -709,13 +792,7 @@ fn render_input_bar(f: &mut Frame, area: Rect, app: &App) {
     let raw_cx = inner.x + 3 + wrapped.cursor_col as u16;
     let max_cx = inner.x + inner.width.saturating_sub(1);
     let cx = raw_cx.min(max_cx);
-    if app.resume_picker.is_none()
-        && app.pending_confirm.is_none()
-        && !app.show_context_modal
-        && app.setup_wizard.is_none()
-        && cy < inner.y + inner.height
-        && inner.width > 0
-    {
+    if !has_modal(app) && cy < inner.y + inner.height && inner.width > 0 {
         f.set_cursor_position((cx, cy));
     }
 }
@@ -1665,6 +1742,259 @@ fn is_horizontal_rule(line: &str) -> bool {
             || t.chars().all(|c| c == '_' || c == ' ') && t.matches('_').count() >= 3)
 }
 
+fn parse_subagent_step(name: &str) -> Option<(&str, Option<&str>)> {
+    let inner = name.strip_prefix("subagent[")?.strip_suffix(']')?;
+    if inner == "watcher" {
+        return Some(("watcher", Some("watch")));
+    }
+    if let Some((role, phase)) = inner.rsplit_once(':') {
+        Some((role, Some(phase)))
+    } else {
+        Some((inner, None))
+    }
+}
+
+fn subagent_role_color(role: &str) -> Color {
+    if role == "watcher" {
+        return CYAN;
+    }
+    const PALETTE: [Color; 5] = [ACCENT_SOFT, CYAN, SUCCESS, AMBER, LAVENDER];
+    let hash: usize = role.bytes().fold(0usize, |acc, b| acc.wrapping_add(b as usize));
+    PALETTE[hash % PALETTE.len()]
+}
+
+fn render_toast(f: &mut Frame, area: Rect, toast: &crate::app::ToastState) {
+    if area.width < 30 || area.height < 5 {
+        return;
+    }
+    let icon = if toast.is_error { "✗ " } else { "✓ " };
+    let border_color = if toast.is_error { ERROR } else { SUCCESS };
+    let max_msg_w = (area.width as usize).saturating_sub(10).min(48);
+    let msg = truncate_to_width(&toast.message, max_msg_w);
+    let width = (icon.width() + msg.width() + 4) as u16;
+    let x = area.x + area.width.saturating_sub(width + 2);
+    let y = area.y + 1;
+    let rect = Rect::new(x, y, width.min(area.width), 3.min(area.height));
+
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(BG_PANEL));
+    let line = Line::from(vec![
+        Span::styled(
+            format!(" {icon}"),
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(msg, Style::default().fg(TEXT_PRIMARY)),
+    ]);
+    f.render_widget(Paragraph::new(line).block(block), rect);
+}
+
+fn render_containers_modal(
+    f: &mut Frame,
+    area: Rect,
+    modal_state: &crate::app::ContainersModalState,
+) {
+    let modal = centered_rect(area, 96, 20);
+    f.render_widget(Clear, modal);
+
+    let title = if let Some(pt) = &modal_state.peek_title {
+        format!(" {pt} (Esc/q back • ↑/↓/PgUp/PgDn scroll) ")
+    } else if modal_state.loading {
+        " Containers (/ps • Ctrl+P)  [refreshing…] ".to_string()
+    } else {
+        format!(" Containers (/ps • Ctrl+P)  [{}] ", modal_state.items.len())
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .style(Style::default().bg(BG_PANEL));
+
+    let inner = block.inner(modal);
+    f.render_widget(block, modal);
+    if inner.height < 3 || inner.width < 12 {
+        return;
+    }
+
+    if let Some(body) = &modal_state.peek_body {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+
+        let lines: Vec<Line> = body
+            .lines()
+            .map(|l| Line::from(highlight_code_line(l, "log")))
+            .collect();
+        let max_scroll = lines.len().saturating_sub(chunks[0].height as usize);
+        let scroll = (modal_state.peek_scroll as usize).min(max_scroll) as u16;
+        f.render_widget(
+            Paragraph::new(Text::from(lines))
+                .scroll((scroll, 0))
+                .wrap(Wrap { trim: false }),
+            chunks[0],
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " ↑/↓ or PgUp/PgDn scroll  •  Esc / q back to list",
+                Style::default().fg(TEXT_MUTED),
+            ))),
+            chunks[1],
+        );
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let header = Line::from(vec![
+        Span::styled(
+            format!(
+                "   {:<20} {:<16} {:<10} {:<8} {:<12} {}",
+                "NAME", "STATUS", "HEALTH", "CPU", "MEM", "PORTS"
+            ),
+            Style::default()
+                .fg(TEXT_MUTED)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(header), chunks[0]);
+
+    if let Some(err) = &modal_state.error {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("  Docker error: {err}"),
+                Style::default().fg(ERROR),
+            ))),
+            chunks[1],
+        );
+    } else if modal_state.items.is_empty() {
+        let msg = if modal_state.loading {
+            "  Loading containers…"
+        } else {
+            "  No containers found."
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                msg,
+                Style::default().fg(TEXT_MUTED),
+            ))),
+            chunks[1],
+        );
+    } else {
+        let list_h = chunks[1].height as usize;
+        let sel = modal_state
+            .selected
+            .min(modal_state.items.len().saturating_sub(1));
+        let start = sel.saturating_sub(list_h.saturating_sub(1));
+        let ports_w = (chunks[1].width as usize).saturating_sub(74).max(8);
+
+        let items: Vec<ListItem> = modal_state
+            .items
+            .iter()
+            .skip(start)
+            .take(list_h)
+            .enumerate()
+            .map(|(offset, c)| {
+                let idx = start + offset;
+                let is_sel = idx == sel;
+                let bg = if is_sel { BG_HIGHLIGHT } else { BG_PANEL };
+                let (dot, dot_color) = if !c.running {
+                    ("○ ", TEXT_MUTED)
+                } else if c.health == "unhealthy" {
+                    ("● ", ERROR)
+                } else if c.health == "starting" {
+                    ("● ", AMBER)
+                } else {
+                    ("● ", SUCCESS)
+                };
+                let health_color = match c.health.as_str() {
+                    "healthy" => SUCCESS,
+                    "unhealthy" => ERROR,
+                    "starting" => AMBER,
+                    _ => TEXT_MUTED,
+                };
+                let name = truncate_to_width(&c.name, 19);
+                let name_pad = " ".repeat(21usize.saturating_sub(name.width()));
+                let status = truncate_to_width(&c.status, 15);
+                let status_pad = " ".repeat(17usize.saturating_sub(status.width()));
+                let ports = truncate_to_width(&c.ports, ports_w);
+
+                ListItem::new(Line::from(vec![
+                    Span::styled(if is_sel { "❯" } else { " " }, Style::default().fg(ACCENT).bg(bg)),
+                    Span::styled(dot, Style::default().fg(dot_color).bg(bg)),
+                    Span::styled(
+                        format!("{name}{name_pad}"),
+                        Style::default()
+                            .fg(if is_sel { ACCENT } else { TEXT_PRIMARY })
+                            .bg(bg)
+                            .add_modifier(if is_sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(
+                        format!("{status}{status_pad}"),
+                        Style::default()
+                            .fg(if c.running { TEXT_PRIMARY } else { TEXT_MUTED })
+                            .bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{:<10} ", c.health),
+                        Style::default().fg(health_color).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{:<8} ", c.cpu),
+                        Style::default().fg(ACCENT_SOFT).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{:<12} ", c.mem),
+                        Style::default().fg(TEXT_PRIMARY).bg(bg),
+                    ),
+                    Span::styled(ports, Style::default().fg(TEXT_MUTED).bg(bg)),
+                ]))
+                .style(Style::default().bg(bg))
+            })
+            .collect();
+        f.render_widget(List::new(items), chunks[1]);
+    }
+
+    let footer = Line::from(vec![
+        Span::styled(" ↑/↓ ", Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD)),
+        Span::styled("select  ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("w ", Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD)),
+        Span::styled("watch  ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("l ", Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD)),
+        Span::styled("logs  ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("i ", Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD)),
+        Span::styled("inspect  ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("s ", Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD)),
+        Span::styled("stop  ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("r ", Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD)),
+        Span::styled("refresh  ", Style::default().fg(TEXT_MUTED)),
+        Span::styled("Esc ", Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD)),
+        Span::styled("close", Style::default().fg(TEXT_MUTED)),
+    ]);
+    f.render_widget(Paragraph::new(footer), chunks[2]);
+}
+
 fn highlight_code_line(line: &str, lang: &str) -> Vec<Span<'static>> {
     let trimmed = line.trim_start();
     if trimmed.starts_with('#') {
@@ -1674,56 +2004,335 @@ fn highlight_code_line(line: &str, lang: &str) -> Vec<Span<'static>> {
         )];
     }
 
-    if lang.contains("docker") {
-        let keywords = [
-            "FROM",
-            "WORKDIR",
-            "COPY",
-            "ADD",
-            "RUN",
-            "ENV",
-            "ARG",
-            "EXPOSE",
-            "USER",
-            "HEALTHCHECK",
-            "CMD",
-            "ENTRYPOINT",
-            "LABEL",
-            "VOLUME",
-        ];
-        if let Some((first_word, rest)) = trimmed.split_once(char::is_whitespace) {
-            let upper = first_word.to_uppercase();
-            if keywords.contains(&upper.as_str()) {
-                let indent_len = line.len() - trimmed.len();
-                let indent = &line[..indent_len];
-                return vec![
-                    Span::raw(indent.to_string()),
-                    Span::styled(
-                        first_word.to_string(),
-                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!(" {rest}"),
-                        Style::default().fg(ACCENT_SOFT),
-                    ),
-                ];
+    // Split trailing inline # comment (ignoring quotes) for shell/yaml/dockerfile
+    let is_hash_lang = lang.contains("docker")
+        || matches!(
+            lang,
+            "yaml" | "yml" | "compose" | "sh" | "bash" | "zsh" | "shell" | "console" | ""
+        );
+    let (code_part, comment_part) = if is_hash_lang {
+        split_inline_comment(line)
+    } else {
+        (line, "")
+    };
+
+    let mut spans = if lang.contains("docker") {
+        highlight_dockerfile_line(code_part)
+    } else if matches!(lang, "yaml" | "yml" | "compose") {
+        highlight_yaml_line(code_part)
+    } else if lang == "json" || lang == "jsonc" {
+        highlight_json_line(code_part)
+    } else if matches!(lang, "sh" | "bash" | "zsh" | "shell" | "console") {
+        highlight_shell_line(code_part)
+    } else if matches!(lang, "http" | "log" | "logs") || looks_like_log_or_http(trimmed) {
+        highlight_log_or_http_line(code_part)
+    } else {
+        vec![Span::styled(
+            code_part.to_string(),
+            Style::default().fg(ACCENT_SOFT),
+        )]
+    };
+
+    if !comment_part.is_empty() {
+        spans.push(Span::styled(
+            comment_part.to_string(),
+            Style::default().fg(TEXT_MUTED),
+        ));
+    }
+    spans
+}
+
+fn split_inline_comment(line: &str) -> (&str, &str) {
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single && (i == 0 || bytes[i - 1] != b'\\') => in_double = !in_double,
+            b'#' if !in_single && !in_double && i > 0 && bytes[i - 1].is_ascii_whitespace() => {
+                return line.split_at(i - 1);
             }
+            _ => {}
         }
     }
+    (line, "")
+}
 
-    // Highlight inline # comment at end of shell/yaml lines
-    if let Some(pos) = line.find(" #") {
-        let (code_part, comment_part) = line.split_at(pos);
-        return vec![
-            Span::styled(code_part.to_string(), Style::default().fg(ACCENT_SOFT)),
-            Span::styled(comment_part.to_string(), Style::default().fg(TEXT_MUTED)),
-        ];
+fn highlight_dockerfile_line(line: &str) -> Vec<Span<'static>> {
+    let trimmed = line.trim_start();
+    const KEYWORDS: &[&str] = &[
+        "FROM",
+        "WORKDIR",
+        "COPY",
+        "ADD",
+        "RUN",
+        "ENV",
+        "ARG",
+        "EXPOSE",
+        "USER",
+        "HEALTHCHECK",
+        "CMD",
+        "ENTRYPOINT",
+        "LABEL",
+        "VOLUME",
+    ];
+    if let Some((first_word, rest)) = trimmed.split_once(char::is_whitespace) {
+        let upper = first_word.to_uppercase();
+        if KEYWORDS.contains(&upper.as_str()) {
+            let indent_len = line.len() - trimmed.len();
+            let mut spans = vec![
+                Span::raw(line[..indent_len].to_string()),
+                Span::styled(
+                    first_word.to_string(),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+            ];
+            spans.extend(highlight_shell_tokens(rest, false));
+            return spans;
+        }
     }
-
     vec![Span::styled(
         line.to_string(),
         Style::default().fg(ACCENT_SOFT),
     )]
+}
+
+fn highlight_yaml_line(line: &str) -> Vec<Span<'static>> {
+    let trimmed = line.trim_start();
+    let indent_len = line.len() - trimmed.len();
+    let indent = &line[..indent_len];
+    if let Some(after_dash) = trimmed.strip_prefix("- ") {
+        let mut spans = vec![
+            Span::raw(indent.to_string()),
+            Span::styled("- ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        ];
+        spans.extend(highlight_yaml_value_or_kv(after_dash));
+        return spans;
+    }
+    let mut spans = vec![Span::raw(indent.to_string())];
+    spans.extend(highlight_yaml_value_or_kv(trimmed));
+    spans
+}
+
+fn highlight_yaml_value_or_kv(s: &str) -> Vec<Span<'static>> {
+    if let Some(colon) = s.find(':') {
+        let key = &s[..colon];
+        let after = &s[colon + 1..];
+        let valid_key = !key.is_empty()
+            && !key.starts_with('"')
+            && !key.starts_with('\'')
+            && !key.contains(' ')
+            && (after.is_empty() || after.starts_with(' '));
+        if valid_key {
+            let mut spans = vec![
+                Span::styled(
+                    key.to_string(),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(":", Style::default().fg(BORDER_DIM)),
+            ];
+            if !after.is_empty() {
+                spans.extend(highlight_scalar_value(after));
+            }
+            return spans;
+        }
+    }
+    highlight_scalar_value(s)
+}
+
+fn highlight_scalar_value(val: &str) -> Vec<Span<'static>> {
+    let trimmed = val.trim();
+    let lead_len = val.len() - val.trim_start().len();
+    let lead = &val[..lead_len];
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        return vec![
+            Span::raw(lead.to_string()),
+            Span::styled(trimmed.to_string(), Style::default().fg(SUCCESS)),
+        ];
+    }
+    if matches!(trimmed, "true" | "false" | "null" | "yes" | "no")
+        || (!trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-'))
+    {
+        return vec![
+            Span::raw(lead.to_string()),
+            Span::styled(trimmed.to_string(), Style::default().fg(AMBER)),
+        ];
+    }
+    vec![Span::styled(
+        val.to_string(),
+        Style::default().fg(ACCENT_SOFT),
+    )]
+}
+
+fn highlight_json_line(line: &str) -> Vec<Span<'static>> {
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end_q) = rest.find('"') {
+            let after_key = &rest[end_q + 1..];
+            if let Some(colon_idx) = after_key.find(':') {
+                if after_key[..colon_idx].trim().is_empty() {
+                    let key_str = format!("\"{}\"", &rest[..end_q]);
+                    let val_raw = &after_key[colon_idx + 1..];
+                    let val_clean = val_raw.trim().trim_end_matches(',');
+                    let trailing_comma = if val_raw.trim_end().ends_with(',') { "," } else { "" };
+                    let lead = &val_raw[..val_raw.len() - val_raw.trim_start().len()];
+                    let val_style = if val_clean.starts_with('"') {
+                        Style::default().fg(SUCCESS)
+                    } else if matches!(val_clean, "true" | "false" | "null")
+                        || (!val_clean.is_empty()
+                            && val_clean.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-'))
+                    {
+                        Style::default().fg(AMBER)
+                    } else {
+                        Style::default().fg(ACCENT_SOFT)
+                    };
+                    return vec![
+                        Span::raw(indent.to_string()),
+                        Span::styled(key_str, Style::default().fg(ACCENT)),
+                        Span::styled(":", Style::default().fg(BORDER_DIM)),
+                        Span::raw(lead.to_string()),
+                        Span::styled(val_clean.to_string(), val_style),
+                        Span::styled(trailing_comma.to_string(), Style::default().fg(BORDER_DIM)),
+                    ];
+                }
+            }
+        }
+    }
+    highlight_scalar_value(line)
+}
+
+fn highlight_shell_line(line: &str) -> Vec<Span<'static>> {
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+    let mut spans = vec![Span::raw(indent.to_string())];
+    let body = if let Some(after_prompt) = trimmed.strip_prefix("$ ") {
+        spans.push(Span::styled(
+            "$ ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+        after_prompt
+    } else {
+        trimmed
+    };
+    spans.extend(highlight_shell_tokens(body, true));
+    spans
+}
+
+fn highlight_shell_tokens(s: &str, highlight_cmd: bool) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut first = highlight_cmd;
+    let mut i = 0;
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            spans.push(Span::raw(s[start..i].to_string()));
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != q {
+                if q == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                }
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            spans.push(Span::styled(s[start..i].to_string(), Style::default().fg(SUCCESS)));
+            first = false;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let tok = &s[start..i];
+        let style = if first {
+            first = false;
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else if tok.starts_with('-') && tok.len() > 1 {
+            Style::default().fg(CYAN)
+        } else if matches!(tok, "|" | "&&" | "||" | ">" | ">>" | "AS") {
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(ACCENT_SOFT)
+        };
+        spans.push(Span::styled(tok.to_string(), style));
+    }
+    spans
+}
+
+fn looks_like_log_or_http(trimmed: &str) -> bool {
+    trimmed.contains("HTTP/1.")
+        || trimmed.contains("HTTP/2")
+        || trimmed.contains("ERROR")
+        || trimmed.contains("WARN")
+        || trimmed.contains("INFO")
+        || trimmed.starts_with("GET ")
+        || trimmed.starts_with("POST ")
+        || trimmed.starts_with("PUT ")
+        || trimmed.starts_with("DELETE ")
+        || trimmed.starts_with("PATCH ")
+}
+
+fn highlight_log_or_http_line(line: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    let bytes = line.as_bytes();
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            spans.push(Span::raw(line[start..i].to_string()));
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let tok = &line[start..i];
+        let clean = tok.trim_matches(|c: char| matches!(c, '[' | ']' | ':' | ','));
+        let style = match clean {
+            "ERROR" | "FATAL" | "CRIT" | "CRITICAL" => {
+                Style::default().fg(ERROR).add_modifier(Modifier::BOLD)
+            }
+            "WARN" | "WARNING" => Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            "INFO" => Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            "DEBUG" => Style::default().fg(TEXT_MUTED),
+            "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" => {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            }
+            _ => {
+                if clean.len() == 3 && clean.bytes().all(|b| b.is_ascii_digit()) {
+                    match clean.as_bytes()[0] {
+                        b'2' => Style::default().fg(SUCCESS).add_modifier(Modifier::BOLD),
+                        b'3' => Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                        b'4' => Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                        b'5' => Style::default().fg(ERROR).add_modifier(Modifier::BOLD),
+                        _ => Style::default().fg(TEXT_PRIMARY),
+                    }
+                } else {
+                    Style::default().fg(TEXT_PRIMARY)
+                }
+            }
+        };
+        spans.push(Span::styled(tok.to_string(), style));
+    }
+    spans
 }
 
 fn is_table_row(line: &str) -> bool {
@@ -2140,5 +2749,35 @@ mod tests {
     fn truncate_and_tail_respect_width() {
         assert_eq!(truncate_to_width("abcdef", 4), "abc…");
         assert_eq!(tail_to_width("https://example.com/v1/chat", 10), "…m/v1/chat");
+    }
+
+    #[test]
+    fn parses_subagent_step_roles_and_phases() {
+        assert_eq!(parse_subagent_step("subagent[backend:plan]"), Some(("backend", Some("plan"))));
+        assert_eq!(parse_subagent_step("subagent[db:exec]"), Some(("db", Some("exec"))));
+        assert_eq!(parse_subagent_step("subagent[watcher]"), Some(("watcher", Some("watch"))));
+        assert_eq!(parse_subagent_step("subagent[reviewer]"), Some(("reviewer", None)));
+        assert_eq!(parse_subagent_step("docker_build"), None);
+    }
+
+    #[test]
+    fn highlights_yaml_json_shell_and_http() {
+        let yaml = highlight_code_line("  restart: \"always\" # policy", "yaml");
+        assert!(yaml.iter().any(|s| s.content == "restart" && s.style.fg == Some(ACCENT)));
+        assert!(yaml.iter().any(|s| s.content == "\"always\"" && s.style.fg == Some(SUCCESS)));
+        assert!(yaml.iter().any(|s| s.content.contains("# policy") && s.style.fg == Some(TEXT_MUTED)));
+
+        let json = highlight_code_line("  \"healthy\": true,", "json");
+        assert!(json.iter().any(|s| s.content == "\"healthy\"" && s.style.fg == Some(ACCENT)));
+        assert!(json.iter().any(|s| s.content == "true" && s.style.fg == Some(AMBER)));
+
+        let sh = highlight_code_line("$ docker build -t app \"a # b\"", "bash");
+        assert!(sh.iter().any(|s| s.content == "-t" && s.style.fg == Some(CYAN)));
+        assert!(sh.iter().any(|s| s.content == "\"a # b\"" && s.style.fg == Some(SUCCESS)));
+
+        let log = highlight_code_line("ERROR GET /health 503", "log");
+        assert!(log.iter().any(|s| s.content == "ERROR" && s.style.fg == Some(ERROR)));
+        assert!(log.iter().any(|s| s.content == "GET" && s.style.fg == Some(ACCENT)));
+        assert!(log.iter().any(|s| s.content == "503" && s.style.fg == Some(ERROR)));
     }
 }

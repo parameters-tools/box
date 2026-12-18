@@ -15,7 +15,8 @@ pub struct TokenUsage {
 use crate::app::PermissionMode;
 use crate::config::{SavedConfig, load_saved_config};
 use crate::tools::{
-    WatchSnapshot, execute_tool, resolve_safe_subdir, tool_definitions, tool_definitions_filtered,
+    ContainerSummary, WatchSnapshot, execute_tool, resolve_safe_subdir, tool_definitions,
+    tool_definitions_filtered,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +176,15 @@ pub enum AgentUpdate {
     WatchEnded {
         container: String,
         reason: String,
+    },
+    ContainersLoaded(Result<Vec<ContainerSummary>, String>),
+    ContainerPeek {
+        title: String,
+        body: String,
+    },
+    Toast {
+        message: String,
+        is_error: bool,
     },
     AssistantReply(String),
     HistoryUpdated(Vec<Value>),

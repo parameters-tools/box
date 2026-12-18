@@ -1852,6 +1852,138 @@ pub async fn fetch_container_logs(container: &str, tail: u32) -> String {
         .unwrap_or_else(|| "(no logs)".to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerSummary {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub status: String,
+    pub running: bool,
+    pub health: String,
+    pub ports: String,
+    pub cpu: String,
+    pub mem: String,
+}
+
+fn parse_health_from_status(status: &str) -> String {
+    if status.contains("(unhealthy)") {
+        "unhealthy".to_string()
+    } else if status.contains("(healthy)") {
+        "healthy".to_string()
+    } else if status.contains("(health: starting)") || status.contains("(starting)") {
+        "starting".to_string()
+    } else {
+        "-".to_string()
+    }
+}
+
+/// Fetch all Docker containers with live CPU/mem stats concurrently (for `/ps` dashboard).
+pub async fn list_containers_snapshot() -> Result<Vec<ContainerSummary>, String> {
+    let (ps_out, stats_out) = tokio::join!(
+        Command::new("docker")
+            .args([
+                "ps",
+                "-a",
+                "--format",
+                "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}",
+            ])
+            .output(),
+        Command::new("docker")
+            .args([
+                "stats",
+                "--no-stream",
+                "--format",
+                "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}",
+            ])
+            .output()
+    );
+
+    let ps = ps_out.map_err(|e| format!("Failed to run docker ps: {e}"))?;
+    if !ps.status.success() {
+        let err = String::from_utf8_lossy(&ps.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Docker daemon unavailable".to_string()
+        } else {
+            err
+        });
+    }
+
+    let mut stats_map: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    if let Ok(st) = stats_out {
+        if st.status.success() {
+            let txt = String::from_utf8_lossy(&st.stdout);
+            for line in txt.lines() {
+                let mut parts = line.split('\t');
+                if let (Some(name), Some(cpu), Some(mem)) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    let mem_short = mem.split('/').next().unwrap_or(mem).trim().to_string();
+                    stats_map.insert(name.trim().to_string(), (cpu.trim().to_string(), mem_short));
+                }
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    let txt = String::from_utf8_lossy(&ps.stdout);
+    for line in txt.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let id = parts.next().unwrap_or("").trim().to_string();
+        let name = parts.next().unwrap_or("").trim().to_string();
+        let image = parts.next().unwrap_or("").trim().to_string();
+        let status = parts.next().unwrap_or("").trim().to_string();
+        let ports = parts.next().unwrap_or("").trim().to_string();
+        let running = status.starts_with("Up");
+        let health = parse_health_from_status(&status);
+        let (cpu, mem) = stats_map
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| ("-".to_string(), "-".to_string()));
+        items.push(ContainerSummary {
+            id,
+            name,
+            image,
+            status,
+            running,
+            health,
+            ports: if ports.is_empty() { "-".to_string() } else { ports },
+            cpu,
+            mem,
+        });
+    }
+
+    // Running containers first, then alphabetical by name
+    items.sort_by(|a, b| b.running.cmp(&a.running).then_with(|| a.name.cmp(&b.name)));
+    Ok(items)
+}
+
+pub async fn stop_container_quick(container: &str) -> Result<String, String> {
+    let out = Command::new("docker")
+        .args(["stop", container])
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run docker stop: {e}"))?;
+    if out.status.success() {
+        Ok(format!("Stopped {container}"))
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub async fn inspect_container_quick(container: &str) -> String {
+    let out = tool_docker_inspect(container, true, 30).await;
+    if out.ok {
+        out.body
+    } else {
+        format!("{}\n\n{}", out.summary, out.body)
+    }
+}
+
 fn tool_write_compose(workspace: &Path, compose_yaml: &str) -> ToolOutput {
     if compose_yaml.trim().is_empty() {
         return ToolOutput {
@@ -2262,5 +2394,13 @@ mod tests {
         assert_eq!(mask_env_entry("PORT=8080"), "PORT=8080");
         assert_eq!(mask_env_entry("API_KEY=secret123"), "API_KEY=***");
         assert_eq!(mask_env_entry("DB_PASSWORD=hunter2"), "DB_PASSWORD=***");
+    }
+
+    #[test]
+    fn parses_container_health_from_status() {
+        assert_eq!(parse_health_from_status("Up 2 minutes (healthy)"), "healthy");
+        assert_eq!(parse_health_from_status("Up 10s (unhealthy)"), "unhealthy");
+        assert_eq!(parse_health_from_status("Up 3s (health: starting)"), "starting");
+        assert_eq!(parse_health_from_status("Exited (0) 5 minutes ago"), "-");
     }
 }

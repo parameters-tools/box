@@ -12,7 +12,8 @@ use crate::commands::matching_commands;
 use crate::config::{ALL_PRESETS, ProviderPreset, SavedConfig, save_config};
 use crate::sessions::{SessionData, list_sessions, new_session_id, now_epoch_secs, save_session};
 use crate::tools::{
-    WatchSnapshot, check_docker_daemon, execute_tool, fetch_container_logs, probe_container_watch,
+    ContainerSummary, WatchSnapshot, check_docker_daemon, execute_tool, fetch_container_logs,
+    inspect_container_quick, list_containers_snapshot, probe_container_watch, stop_container_quick,
 };
 
 pub const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -111,6 +112,47 @@ impl SetupWizardState {
     }
 }
 
+pub struct ToastState {
+    pub message: String,
+    pub is_error: bool,
+    pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContainersModalState {
+    pub items: Vec<ContainerSummary>,
+    pub selected: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub last_refreshed: Option<Instant>,
+    pub peek_title: Option<String>,
+    pub peek_body: Option<String>,
+    pub peek_scroll: u16,
+}
+
+impl ContainersModalState {
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            selected: 0,
+            loading: true,
+            error: None,
+            last_refreshed: None,
+            peek_title: None,
+            peek_body: None,
+            peek_scroll: 0,
+        }
+    }
+
+    pub fn selected_item(&self) -> Option<&ContainerSummary> {
+        if self.items.is_empty() {
+            None
+        } else {
+            self.items.get(self.selected.min(self.items.len() - 1))
+        }
+    }
+}
+
 pub struct WatchState {
     pub container: String,
     pub snapshot: Option<WatchSnapshot>,
@@ -192,7 +234,9 @@ pub struct App {
     pub show_context_modal: bool,
     pub show_step_logs: bool,
     pub setup_wizard: Option<SetupWizardState>,
+    pub containers_modal: Option<ContainersModalState>,
     pub watch_state: Option<WatchState>,
+    pub toast: Option<ToastState>,
 
     pub is_busy: bool,
     pub is_streaming_reply: bool,
@@ -256,7 +300,9 @@ impl App {
             show_context_modal: false,
             show_step_logs: false,
             setup_wizard: None,
+            containers_modal: None,
             watch_state: None,
+            toast: None,
             is_busy: false,
             is_streaming_reply: false,
             status_label: String::new(),
@@ -593,10 +639,9 @@ impl App {
             "/mode" => {
                 if arg.is_empty() {
                     self.permission_mode = self.permission_mode.next();
-                    self.push_feed(
-                        FeedKind::Success,
-                        format!("Switched permission mode to {}", self.permission_mode.label()),
-                        None,
+                    self.show_toast(
+                        format!("Mode → {}", self.permission_mode.label()),
+                        false,
                     );
                 } else {
                     let target = match arg.to_lowercase().as_str() {
@@ -607,11 +652,7 @@ impl App {
                     };
                     if let Some(m) = target {
                         self.permission_mode = m;
-                        self.push_feed(
-                            FeedKind::Success,
-                            format!("Switched permission mode to {}", m.label()),
-                            None,
-                        );
+                        self.show_toast(format!("Mode → {}", m.label()), false);
                     } else {
                         self.push_feed(
                             FeedKind::Error,
@@ -639,6 +680,9 @@ impl App {
                     let _ = tx.send(AgentUpdate::Finished);
                 });
             }
+            "/ps" => {
+                self.open_containers_modal();
+            }
             "/watch" => {
                 if arg.is_empty() {
                     self.push_feed(
@@ -648,6 +692,7 @@ impl App {
                     );
                 } else {
                     self.start_watch(arg.to_string());
+                    self.show_toast(format!("Watching {arg}"), false);
                     self.push_feed(
                         FeedKind::Info,
                         format!("Watching container '{arg}' (polling every 2s)"),
@@ -658,9 +703,9 @@ impl App {
             "/unwatch" => {
                 if self.watch_state.is_some() {
                     self.stop_watch();
-                    self.push_feed(FeedKind::Info, "Stopped watching container", None);
+                    self.show_toast("Stopped watching", false);
                 } else {
-                    self.push_feed(FeedKind::Info, "No active container watch", None);
+                    self.show_toast("No active watch", false);
                 }
             }
             "/status" => {
@@ -777,6 +822,8 @@ impl App {
                         "/dir <path>      Switch target project directory\n\
                          /model [name]    Show or switch LLM model\n\
                          /inspect         Inspect target project files & manifests\n\
+                         /ps              Open live container dashboard (Ctrl+P)\n\
+                         /watch <name>    Watch a running container & auto-alert\n\
                          /new             Start a new conversation\n\
                          /resume [query]  Resume a previous conversation\n\
                          /status          Show workspace, Docker, and LLM status\n\
@@ -855,23 +902,98 @@ impl App {
             });
 
         let Some(text) = content.filter(|s| !s.trim().is_empty()) else {
-            self.push_feed(FeedKind::Info, "Nothing to copy yet", None);
+            self.show_toast("Nothing to copy yet", false);
             return;
         };
 
         match copy_to_clipboard(&text) {
             Ok(tool) => {
                 let lines = text.lines().count();
-                self.push_feed(
-                    FeedKind::Success,
-                    format!("Copied {lines} line(s) to clipboard via {tool}"),
-                    None,
-                );
+                self.show_toast(format!("Copied {lines} line(s) via {tool}"), false);
             }
             Err(e) => {
-                self.push_feed(FeedKind::Error, "Clipboard copy failed", Some(e));
+                self.show_toast(format!("Copy failed: {e}"), true);
             }
         }
+    }
+
+    pub fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
+        self.toast = Some(ToastState {
+            message: message.into(),
+            is_error,
+            expires_at: Instant::now() + std::time::Duration::from_secs(3),
+        });
+    }
+
+    pub fn open_containers_modal(&mut self) {
+        self.containers_modal = Some(ContainersModalState::new());
+        self.refresh_containers_modal();
+    }
+
+    pub fn refresh_containers_modal(&mut self) {
+        if let Some(m) = &mut self.containers_modal {
+            m.loading = true;
+        }
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let res = list_containers_snapshot().await;
+            let _ = tx.send(AgentUpdate::ContainersLoaded(res));
+        });
+    }
+
+    pub fn peek_container_logs(&mut self, container: String) {
+        if let Some(m) = &mut self.containers_modal {
+            m.peek_title = Some(format!("Logs: {container}"));
+            m.peek_body = Some("Loading recent logs…".to_string());
+            m.peek_scroll = 0;
+        }
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let body = fetch_container_logs(&container, 80).await;
+            let _ = tx.send(AgentUpdate::ContainerPeek {
+                title: format!("Logs: {container}"),
+                body,
+            });
+        });
+    }
+
+    pub fn peek_container_inspect(&mut self, container: String) {
+        if let Some(m) = &mut self.containers_modal {
+            m.peek_title = Some(format!("Inspect: {container}"));
+            m.peek_body = Some("Inspecting container…".to_string());
+            m.peek_scroll = 0;
+        }
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let body = inspect_container_quick(&container).await;
+            let _ = tx.send(AgentUpdate::ContainerPeek {
+                title: format!("Inspect: {container}"),
+                body,
+            });
+        });
+    }
+
+    pub fn stop_container_from_modal(&mut self, container: String) {
+        self.show_toast(format!("Stopping {container}…"), false);
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            match stop_container_quick(&container).await {
+                Ok(msg) => {
+                    let _ = tx.send(AgentUpdate::Toast {
+                        message: msg,
+                        is_error: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AgentUpdate::Toast {
+                        message: format!("Stop failed: {e}"),
+                        is_error: true,
+                    });
+                }
+            }
+            let res = list_containers_snapshot().await;
+            let _ = tx.send(AgentUpdate::ContainersLoaded(res));
+        });
     }
 
     pub fn apply_setup(&mut self, wizard: SetupWizardState) {
@@ -1203,6 +1325,37 @@ impl App {
                         Some(reason),
                     );
                 }
+            }
+            AgentUpdate::ContainersLoaded(res) => {
+                if let Some(m) = &mut self.containers_modal {
+                    m.loading = false;
+                    m.last_refreshed = Some(Instant::now());
+                    match res {
+                        Ok(items) => {
+                            let len = items.len();
+                            m.items = items;
+                            m.error = None;
+                            if len == 0 {
+                                m.selected = 0;
+                            } else {
+                                m.selected = m.selected.min(len - 1);
+                            }
+                        }
+                        Err(e) => {
+                            m.error = Some(e);
+                        }
+                    }
+                }
+            }
+            AgentUpdate::ContainerPeek { title, body } => {
+                if let Some(m) = &mut self.containers_modal {
+                    if m.peek_title.as_deref() == Some(title.as_str()) {
+                        m.peek_body = Some(body);
+                    }
+                }
+            }
+            AgentUpdate::Toast { message, is_error } => {
+                self.show_toast(message, is_error);
             }
             AgentUpdate::AssistantReply(text) => {
                 if self.is_streaming_reply {
