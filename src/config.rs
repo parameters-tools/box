@@ -91,19 +91,73 @@ pub fn load_saved_config() -> Option<SavedConfig> {
     serde_json::from_str(&raw).ok()
 }
 
+pub fn validate_base_url(url: &str, has_api_key: bool) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Base URL cannot be empty.".to_string());
+    }
+    if trimmed.starts_with("https://") {
+        return Ok(());
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        if !has_api_key {
+            return Ok(());
+        }
+        let host = rest
+            .split(['/', ':', '?'])
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1")
+            || rest.starts_with("[::1]");
+        if is_loopback {
+            return Ok(());
+        }
+        return Err(
+            "Refusing to send an API key over plaintext http:// to a non-localhost endpoint. Use https://."
+                .to_string(),
+        );
+    }
+    Err("Base URL must start with https:// or http://.".to_string())
+}
+
 pub fn save_config(cfg: &SavedConfig) -> Result<PathBuf, String> {
+    let has_key = cfg
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    validate_base_url(&cfg.base_url, has_key)?;
+
     let path = config_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Create config dir failed: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("Serialize config failed: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("Write config failed: {e}"))?;
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("Open config failed: {e}"))?;
+        file.write_all(json.as_bytes())
+            .map_err(|e| format!("Write config failed: {e}"))?;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, json).map_err(|e| format!("Write config failed: {e}"))?;
     }
 
     Ok(path)
@@ -121,5 +175,16 @@ mod tests {
         }
         assert!(!ProviderPreset::Ollama.needs_key());
         assert!(ProviderPreset::SarvamAi.needs_key());
+    }
+
+    #[test]
+    fn validates_base_url_for_api_keys() {
+        assert!(validate_base_url("https://api.openai.com/v1/chat/completions", true).is_ok());
+        assert!(validate_base_url("http://127.0.0.1:11434", true).is_ok());
+        assert!(validate_base_url("http://localhost:8000/v1", true).is_ok());
+        assert!(validate_base_url("http://[::1]:8000/v1", true).is_ok());
+        assert!(validate_base_url("http://remote.example.com/v1", false).is_ok());
+        assert!(validate_base_url("http://remote.example.com/v1", true).is_err());
+        assert!(validate_base_url("ftp://example.com", false).is_err());
     }
 }

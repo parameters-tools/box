@@ -1526,31 +1526,98 @@ async fn run_self_update() -> Result<String, String> {
         ));
     }
 
-    // Otherwise run install.sh targeting the current binary's directory
+    // Otherwise download the release tarball directly (no `curl | bash`) and verify SHA-256 checksum.
     let install_dir = exe
         .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "$HOME/.local/bin".to_string());
+        .map(PathBuf::from)
+        .ok_or_else(|| "Cannot determine install directory".to_string())?;
+    let target_bin = install_dir.join("box");
 
-    let out = tokio::process::Command::new("bash")
-        .arg("-c")
-        .arg("curl -fsSL https://raw.githubusercontent.com/parameters-tools/box/main/install.sh | bash")
-        .env("BOX_INSTALL_DIR", &install_dir)
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!("box-update-{}-{nonce}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&tmp_dir)
+            .map_err(|e| format!("Cannot create temp update dir: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("Cannot create temp update dir: {e}"))?;
+    let tarball = tmp_dir.join("box-linux-x86_64.tar.gz");
+    let sums = tmp_dir.join("SHA256SUMS");
+
+    let base_url = "https://github.com/parameters-tools/box/releases/latest/download";
+    let dl_tar = tokio::process::Command::new("curl")
+        .args(["-fsSL", &format!("{base_url}/box-linux-x86_64.tar.gz"), "-o"])
+        .arg(&tarball)
         .output()
         .await
-        .map_err(|e| format!("Installer failed: {e}"))?;
+        .map_err(|e| format!("curl failed: {e}"))?;
+    if !dl_tar.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err("Failed to download release archive".to_string());
+    }
 
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("Installer exited with {}", out.status)
-        } else {
-            stderr
-        });
+    let dl_sums = tokio::process::Command::new("curl")
+        .args(["-fsSL", &format!("{base_url}/SHA256SUMS"), "-o"])
+        .arg(&sums)
+        .output()
+        .await
+        .map_err(|e| format!("curl SHA256SUMS failed: {e}"))?;
+    if !dl_sums.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(
+            "Release is missing SHA256SUMS; refusing unverified binary update".to_string(),
+        );
+    }
+
+    let verify = tokio::process::Command::new("sha256sum")
+        .args(["-c", "SHA256SUMS"])
+        .current_dir(&tmp_dir)
+        .output()
+        .await
+        .map_err(|e| format!("sha256sum failed: {e}"))?;
+    if !verify.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err("SHA-256 checksum verification failed; update aborted".to_string());
+    }
+
+    let unpack = tokio::process::Command::new("tar")
+        .args(["-xzf"])
+        .arg(&tarball)
+        .arg("-C")
+        .arg(&tmp_dir)
+        .arg("box")
+        .output()
+        .await
+        .map_err(|e| format!("tar extract failed: {e}"))?;
+    if !unpack.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err("Failed to extract verified binary".to_string());
+    }
+
+    let extracted = tmp_dir.join("box");
+    let install = tokio::process::Command::new("install")
+        .args(["-m", "755"])
+        .arg(&extracted)
+        .arg(&target_bin)
+        .output()
+        .await
+        .map_err(|e| format!("install failed: {e}"))?;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    if !install.status.success() {
+        return Err(String::from_utf8_lossy(&install.stderr).trim().to_string());
     }
 
     Ok(format!(
-        "Updated binary in {install_dir} — restart box to use the new version"
+        "Verified & updated binary in {} — restart box to use the new version",
+        install_dir.display()
     ))
 }
 

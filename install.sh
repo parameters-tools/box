@@ -15,14 +15,20 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 installed=0
 
-# 1. Try prebuilt GitHub Release binary on Linux x86_64
+# 1. Try prebuilt GitHub Release binary on Linux x86_64 (with SHA-256 verification)
+SUMS_URL="https://github.com/$REPO/releases/latest/download/SHA256SUMS"
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && command -v curl >/dev/null 2>&1; then
-  if curl -fsSL "$ASSET_URL" -o "$TMP_DIR/box.tar.gz" 2>/dev/null; then
-    tar -xzf "$TMP_DIR/box.tar.gz" -C "$TMP_DIR"
-    if [ -f "$TMP_DIR/box" ]; then
-      install -m 755 "$TMP_DIR/box" "$BIN_PATH"
-      installed=1
-      echo "Installed prebuilt binary to $BIN_PATH"
+  if curl -fsSL "$ASSET_URL" -o "$TMP_DIR/box-linux-x86_64.tar.gz" 2>/dev/null \
+    && curl -fsSL "$SUMS_URL" -o "$TMP_DIR/SHA256SUMS" 2>/dev/null; then
+    if command -v sha256sum >/dev/null 2>&1 && (cd "$TMP_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+      tar -xzf "$TMP_DIR/box-linux-x86_64.tar.gz" -C "$TMP_DIR" box
+      if [ -f "$TMP_DIR/box" ]; then
+        install -m 755 "$TMP_DIR/box" "$BIN_PATH"
+        installed=1
+        echo "Verified and installed prebuilt binary to $BIN_PATH"
+      fi
+    else
+      echo "Warning: SHA-256 checksum verification failed or sha256sum missing; falling back to source build." >&2
     fi
   fi
 fi

@@ -34,12 +34,15 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Package tarball
+      - name: Package tarball & checksum
         run: |
           tar -czf box-linux-x86_64.tar.gz -C target/release box
+          sha256sum box-linux-x86_64.tar.gz > SHA256SUMS
 
       - name: Upload GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: box-linux-x86_64.tar.gz
+          files: |
+            box-linux-x86_64.tar.gz
+            SHA256SUMS

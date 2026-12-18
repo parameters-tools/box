@@ -46,9 +46,31 @@ pub fn save_session(session: &SessionData) {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     let path = dir.join(format!("{}.json", session.id));
     if let Ok(json) = serde_json::to_vec(session) {
-        let _ = std::fs::write(path, json);
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                let _ = file.write_all(&json);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::write(path, json);
+        }
     }
 }
 

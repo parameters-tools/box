@@ -769,8 +769,26 @@ pub async fn run_subagent_task(
                     | "docker_prune"
             );
 
+            let destructive_compose_down = name == "docker_compose_down"
+                && args
+                    .get("volumes")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            let is_destructive =
+                name == "docker_remove" || name == "docker_prune" || destructive_compose_down;
+
             let out_body = if mode == PermissionMode::Plan && is_mutating {
                 format!("Blocked `{name}` in read-only subagent.")
+            } else if mode == PermissionMode::Ask && is_mutating {
+                format!(
+                    "Blocked `{name}` inside subagent while Ask mode is active. \
+                     Return this action to the master agent so the user can confirm it."
+                )
+            } else if is_destructive {
+                format!(
+                    "Blocked destructive `{name}` inside subagent. \
+                     Return this action to the master agent so the user can explicitly confirm it."
+                )
             } else {
                 execute_tool(&workspace, &name, &args).await.body
             };

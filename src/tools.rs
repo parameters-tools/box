@@ -698,6 +698,12 @@ pub fn resolve_safe_subdir(workspace: &Path, rel: &str) -> Result<PathBuf, Strin
     Ok(p)
 }
 
+fn has_git_component(rel: &str) -> bool {
+    Path::new(rel).components().any(|c| {
+        matches!(c, Component::Normal(os) if os.to_string_lossy().eq_ignore_ascii_case(".git"))
+    })
+}
+
 fn resolve_safe_path(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
     let p = Path::new(rel);
     if p.is_absolute() {
@@ -708,7 +714,83 @@ fn resolve_safe_path(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
             return Err("Parent directory traversal ('..') is not allowed.".to_string());
         }
     }
+
+    // If workspace exists on disk, canonicalize workspace and the deepest existing
+    // ancestor of the target to block symlinks that escape the workspace.
+    if let Ok(canon_ws) = std::fs::canonicalize(workspace) {
+        let candidate = canon_ws.join(p);
+        let mut ancestor = candidate.as_path();
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        while !ancestor.exists() {
+            // Also reject a dangling symlink whose link target escapes workspace.
+            if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
+                if meta.file_type().is_symlink() {
+                    return Err("Symlink target cannot be verified inside workspace.".to_string());
+                }
+            }
+            if let Some(name) = ancestor.file_name() {
+                suffix.push(name.to_os_string());
+            }
+            match ancestor.parent() {
+                Some(parent) => ancestor = parent,
+                None => return Err("Path escapes workspace.".to_string()),
+            }
+        }
+        let canon_anc = std::fs::canonicalize(ancestor)
+            .map_err(|e| format!("Failed to resolve path safely: {e}"))?;
+        if !canon_anc.starts_with(&canon_ws) {
+            return Err("Symlink or path escapes the active workspace.".to_string());
+        }
+        let mut resolved = canon_anc;
+        for part in suffix.into_iter().rev() {
+            resolved.push(part);
+        }
+        return Ok(resolved);
+    }
+
     Ok(workspace.join(p))
+}
+
+fn validate_docker_ref<'a>(value: &'a str, label: &str) -> Result<&'a str, String> {
+    let v = value.trim();
+    if v.is_empty() {
+        return Err(format!("Missing {label}."));
+    }
+    if v.starts_with('-') {
+        return Err(format!("Invalid {label}: cannot start with '-'."));
+    }
+    if v.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "Invalid {label}: whitespace and control characters are not allowed."
+        ));
+    }
+    if !v
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@'))
+    {
+        return Err(format!("Invalid {label}: contains disallowed characters."));
+    }
+    Ok(v)
+}
+
+fn validate_env_entry(entry: &str) -> Result<&str, String> {
+    let e = entry.trim();
+    if e.is_empty() || e.starts_with('-') {
+        return Err("Invalid env entry: cannot be empty or start with '-'.".to_string());
+    }
+    if e.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
+        return Err("Invalid env entry: control characters are not allowed.".to_string());
+    }
+    let key = e.split_once('=').map(|(k, _)| k).unwrap_or(e);
+    let mut chars = key.chars();
+    let valid_start = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_start || !valid_rest {
+        return Err(format!("Invalid env variable name: '{key}'."));
+    }
+    Ok(e)
 }
 
 fn tool_inspect_repo(workspace: &Path) -> ToolOutput {
@@ -888,7 +970,16 @@ fn tool_write_dockerfile(
         };
     }
 
-    let df_path = workspace.join("Dockerfile");
+    let df_path = match resolve_safe_path(workspace, "Dockerfile") {
+        Ok(p) => p,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Blocked write to Dockerfile".to_string(),
+                body: e,
+            };
+        }
+    };
     let prev = std::fs::read_to_string(&df_path).ok();
     if let Err(e) = std::fs::write(&df_path, dockerfile) {
         return ToolOutput {
@@ -901,9 +992,10 @@ fn tool_write_dockerfile(
     let mut msg = format!("Wrote Dockerfile ({} lines)", dockerfile.lines().count());
     if let Some(di) = dockerignore {
         if !di.trim().is_empty() {
-            let di_path = workspace.join(".dockerignore");
-            if std::fs::write(&di_path, di).is_ok() {
-                msg.push_str(" + .dockerignore");
+            if let Ok(di_path) = resolve_safe_path(workspace, ".dockerignore") {
+                if std::fs::write(&di_path, di).is_ok() {
+                    msg.push_str(" + .dockerignore");
+                }
             }
         }
     }
@@ -921,6 +1013,16 @@ fn tool_write_dockerfile(
 }
 
 async fn tool_docker_build(workspace: &Path, tag: &str) -> ToolOutput {
+    let tag = match validate_docker_ref(tag, "image tag") {
+        Ok(t) => t,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Invalid image tag".to_string(),
+                body: e,
+            };
+        }
+    };
     let out = Command::new("docker")
         .arg("build")
         .arg("--progress=plain")
@@ -973,6 +1075,16 @@ async fn tool_docker_test(
     health_path: Option<&str>,
     cmd: &[String],
 ) -> ToolOutput {
+    let tag = match validate_docker_ref(tag, "image tag") {
+        Ok(t) => t,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Invalid image tag".to_string(),
+                body: e,
+            };
+        }
+    };
     // One-shot command test for CLI / batch images
     if !cmd.is_empty() || container_port.is_none() {
         let mut command = Command::new("docker");
@@ -1219,14 +1331,16 @@ async fn tool_docker_list(filter: Option<&str>) -> ToolOutput {
 }
 
 async fn tool_docker_remove(target_type: &str, target: &str, force: bool) -> ToolOutput {
-    let target = target.trim();
-    if target.is_empty() {
-        return ToolOutput {
-            ok: false,
-            summary: "Missing target to remove".to_string(),
-            body: "Provide a non-empty image tag/ID or container name/ID.".to_string(),
-        };
-    }
+    let target = match validate_docker_ref(target, "target") {
+        Ok(t) => t,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Invalid target to remove".to_string(),
+                body: e,
+            };
+        }
+    };
 
     let mut args = match target_type {
         "container" => vec!["rm"],
@@ -1235,6 +1349,7 @@ async fn tool_docker_remove(target_type: &str, target: &str, force: bool) -> Too
     if force {
         args.push("-f");
     }
+    args.push("--");
     args.push(target);
 
     match Command::new("docker").args(&args).output().await {
@@ -1268,14 +1383,16 @@ async fn tool_docker_remove(target_type: &str, target: &str, force: bool) -> Too
 }
 
 async fn tool_docker_stop(container: &str) -> ToolOutput {
-    let container = container.trim();
-    if container.is_empty() {
-        return ToolOutput {
-            ok: false,
-            summary: "Missing container name or ID".to_string(),
-            body: "Provide a non-empty container name or ID to stop.".to_string(),
-        };
-    }
+    let container = match validate_docker_ref(container, "container name or ID") {
+        Ok(c) => c,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Invalid container name or ID".to_string(),
+                body: e,
+            };
+        }
+    };
 
     match Command::new("docker")
         .args(["stop", container])
@@ -1352,25 +1469,50 @@ fn mask_env_entry(entry: &str) -> String {
         return entry.to_string();
     };
     let upper = k.to_uppercase();
-    let is_secret = ["KEY", "SECRET", "TOKEN", "PASS", "PWD", "AUTH", "CREDENTIAL"]
-        .iter()
-        .any(|pat| upper.contains(pat));
+    let is_secret = [
+        "KEY",
+        "SECRET",
+        "TOKEN",
+        "PASS",
+        "PWD",
+        "AUTH",
+        "CREDENTIAL",
+        "COOKIE",
+        "SESSION",
+        "PRIVATE",
+        "CERT",
+        "PEM",
+        "SALT",
+        "SIGNATURE",
+        "DSN",
+    ]
+    .iter()
+    .any(|pat| upper.contains(pat))
+        || upper == "PAT"
+        || upper.ends_with("_PAT");
     if is_secret && !v.is_empty() {
-        format!("{k}=***")
-    } else {
-        entry.to_string()
+        return format!("{k}=***");
     }
+    // Redact embedded credentials inside URLs/URIs (e.g. postgres://user:pass@host/db)
+    if let Some((scheme, rest)) = v.split_once("://") {
+        if let Some((_, host_part)) = rest.split_once('@') {
+            return format!("{k}={scheme}://***@{host_part}");
+        }
+    }
+    entry.to_string()
 }
 
 async fn tool_docker_inspect(container: &str, include_logs: bool, tail: u32) -> ToolOutput {
-    let container = container.trim();
-    if container.is_empty() {
-        return ToolOutput {
-            ok: false,
-            summary: "Missing container name or ID".to_string(),
-            body: "Provide a non-empty container name or ID to inspect.".to_string(),
-        };
-    }
+    let container = match validate_docker_ref(container, "container name or ID") {
+        Ok(c) => c,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Invalid container name or ID".to_string(),
+                body: e,
+            };
+        }
+    };
 
     let inspect_out = match Command::new("docker")
         .args(["inspect", container])
@@ -1635,11 +1777,32 @@ async fn tool_docker_run(
     restart: Option<&str>,
     env: &[String],
 ) -> ToolOutput {
+    let tag = match validate_docker_ref(tag, "image tag") {
+        Ok(t) => t,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Invalid image tag".to_string(),
+                body: e,
+            };
+        }
+    };
     let mut cmd = Command::new("docker");
     cmd.arg("run").arg("-d");
 
     if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.arg("--name").arg(n);
+        match validate_docker_ref(n, "container name") {
+            Ok(valid) => {
+                cmd.arg("--name").arg(valid);
+            }
+            Err(e) => {
+                return ToolOutput {
+                    ok: false,
+                    summary: "Invalid container name".to_string(),
+                    body: e,
+                };
+            }
+        }
     }
 
     if let Some(r) = restart.filter(|s| matches!(*s, "no" | "unless-stopped" | "always")) {
@@ -1653,7 +1816,18 @@ async fn tool_docker_run(
     }
 
     for item in env {
-        cmd.arg("-e").arg(item);
+        match validate_env_entry(item) {
+            Ok(valid) => {
+                cmd.arg("-e").arg(valid);
+            }
+            Err(e) => {
+                return ToolOutput {
+                    ok: false,
+                    summary: "Invalid env entry".to_string(),
+                    body: e,
+                };
+            }
+        }
     }
 
     cmd.arg(tag);
@@ -1746,10 +1920,7 @@ pub struct WatchSnapshot {
 }
 
 pub async fn probe_container_watch(container: &str) -> Result<WatchSnapshot, String> {
-    let container = container.trim();
-    if container.is_empty() {
-        return Err("Missing container name or ID".to_string());
-    }
+    let container = validate_docker_ref(container, "container name or ID")?;
 
     let inspect_out = Command::new("docker")
         .args(["inspect", container])
@@ -1833,6 +2004,9 @@ pub async fn probe_container_watch(container: &str) -> Result<WatchSnapshot, Str
 }
 
 pub async fn fetch_container_logs(container: &str, tail: u32) -> String {
+    let Ok(container) = validate_docker_ref(container, "container name or ID") else {
+        return "(invalid container name or ID)".to_string();
+    };
     let tail_str = tail.to_string();
     Command::new("docker")
         .args(["logs", "--tail", &tail_str, container])
@@ -1963,6 +2137,7 @@ pub async fn list_containers_snapshot() -> Result<Vec<ContainerSummary>, String>
 }
 
 pub async fn stop_container_quick(container: &str) -> Result<String, String> {
+    let container = validate_docker_ref(container, "container name or ID")?;
     let out = Command::new("docker")
         .args(["stop", container])
         .output()
@@ -1992,7 +2167,16 @@ fn tool_write_compose(workspace: &Path, compose_yaml: &str) -> ToolOutput {
             body: "compose_yaml cannot be empty.".to_string(),
         };
     }
-    let path = workspace.join("docker-compose.yml");
+    let path = match resolve_safe_path(workspace, "docker-compose.yml") {
+        Ok(p) => p,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Blocked write to docker-compose.yml".to_string(),
+                body: e,
+            };
+        }
+    };
     let prev = std::fs::read_to_string(&path).ok();
     match std::fs::write(&path, compose_yaml) {
         Ok(()) => {
@@ -2020,7 +2204,18 @@ async fn tool_docker_compose_up(workspace: &Path, service: Option<&str>) -> Tool
     cmd.args(["compose", "up", "-d", "--build"])
         .current_dir(workspace);
     if let Some(s) = service.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.arg(s);
+        match validate_docker_ref(s, "service name") {
+            Ok(valid) => {
+                cmd.arg(valid);
+            }
+            Err(e) => {
+                return ToolOutput {
+                    ok: false,
+                    summary: "Invalid service name".to_string(),
+                    body: e,
+                };
+            }
+        }
     }
 
     let out = match cmd.output().await {
@@ -2106,12 +2301,21 @@ async fn tool_docker_compose_down(workspace: &Path, volumes: bool) -> ToolOutput
 }
 
 async fn tool_docker_exec(container: &str, cmd_args: &[String]) -> ToolOutput {
-    let container = container.trim();
-    if container.is_empty() || cmd_args.is_empty() {
+    let container = match validate_docker_ref(container, "container name or ID") {
+        Ok(c) => c,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Invalid container name or ID".to_string(),
+                body: e,
+            };
+        }
+    };
+    if cmd_args.is_empty() {
         return ToolOutput {
             ok: false,
-            summary: "Missing container or command".to_string(),
-            body: "Provide both container and a non-empty command array.".to_string(),
+            summary: "Missing command".to_string(),
+            body: "Provide a non-empty command array.".to_string(),
         };
     }
 
@@ -2204,7 +2408,18 @@ async fn tool_docker_compose_logs(
     cmd.args(["compose", "logs", "--no-color", "--tail", &tail_str])
         .current_dir(workspace);
     if let Some(s) = service.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.arg(s);
+        match validate_docker_ref(s, "service name") {
+            Ok(valid) => {
+                cmd.arg(valid);
+            }
+            Err(e) => {
+                return ToolOutput {
+                    ok: false,
+                    summary: "Invalid service name".to_string(),
+                    body: e,
+                };
+            }
+        }
     }
 
     match cmd.output().await {
@@ -2253,7 +2468,7 @@ fn tool_write_project_file(workspace: &Path, rel: &str, content: &str) -> ToolOu
             body: "Provide a relative file path inside the workspace.".to_string(),
         };
     }
-    if rel == ".git" || rel.starts_with(".git/") {
+    if has_git_component(rel) {
         return ToolOutput {
             ok: false,
             summary: format!("Blocked write to {rel}"),
@@ -2394,6 +2609,51 @@ mod tests {
         assert_eq!(mask_env_entry("PORT=8080"), "PORT=8080");
         assert_eq!(mask_env_entry("API_KEY=secret123"), "API_KEY=***");
         assert_eq!(mask_env_entry("DB_PASSWORD=hunter2"), "DB_PASSWORD=***");
+        assert_eq!(mask_env_entry("SESSION_COOKIE=abc"), "SESSION_COOKIE=***");
+        assert_eq!(mask_env_entry("GITHUB_PAT=ghp_123"), "GITHUB_PAT=***");
+        assert_eq!(
+            mask_env_entry("DATABASE_URL=postgres://admin:secret@db:5432/app"),
+            "DATABASE_URL=postgres://***@db:5432/app"
+        );
+    }
+
+    #[test]
+    fn blocks_git_component_variants() {
+        assert!(has_git_component(".git"));
+        assert!(has_git_component(".git/hooks/pre-commit"));
+        assert!(has_git_component("./.git/config"));
+        assert!(has_git_component(".GIT/HEAD"));
+        assert!(!has_git_component("src/.gitignore"));
+        assert!(!has_git_component("src/main.rs"));
+    }
+
+    #[test]
+    fn validates_docker_refs_and_env_entries() {
+        assert!(validate_docker_ref("my-app:1.0", "tag").is_ok());
+        assert!(validate_docker_ref("ghcr.io/org/app@sha256:abc", "tag").is_ok());
+        assert!(validate_docker_ref("--privileged", "container").is_err());
+        assert!(validate_docker_ref("-f", "target").is_err());
+        assert!(validate_docker_ref("bad name", "container").is_err());
+        assert!(validate_env_entry("PORT=8080").is_ok());
+        assert!(validate_env_entry("--volume=/:/host").is_err());
+        assert!(validate_env_entry("1BAD=val").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_symlink_escape_outside_workspace() {
+        let base = std::env::temp_dir().join(format!("box-sec-test-{}", std::process::id()));
+        let ws = base.join("ws");
+        let outside = base.join("outside.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("escape.txt")).unwrap();
+
+        assert!(resolve_safe_path(&ws, "escape.txt").is_err());
+        assert!(resolve_safe_path(&ws, "ok.txt").is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
