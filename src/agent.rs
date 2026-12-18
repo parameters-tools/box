@@ -679,7 +679,7 @@ pub async fn run_agent_task(
     let _ = tx.send(AgentUpdate::Finished);
 }
 
-/// Run an isolated subagent loop (no recursive `spawn_subagent`, max 6 steps).
+/// Run an isolated subagent loop (no recursive `spawn_subagent`, max 12 steps).
 pub async fn run_subagent_task(
     client: &reqwest::Client,
     config: &AgentConfig,
@@ -706,7 +706,7 @@ pub async fn run_subagent_task(
     let tools = tool_definitions_filtered(false);
     let (quiet_tx, _quiet_rx) = mpsc::unbounded_channel();
 
-    for _ in 0..6 {
+    for _ in 0..12 {
         let assistant_msg = call_llm(client, config, &messages, &tools, &quiet_tx).await?;
         let tool_calls = assistant_msg
             .get("tool_calls")
@@ -768,7 +768,7 @@ pub async fn run_subagent_task(
         }
     }
 
-    Err("Subagent reached max steps (6)".to_string())
+    Err("Subagent reached max steps (12)".to_string())
 }
 
 /// Dedicated Watch Subagent: inspects a failing container in isolation and hands a clean
