@@ -56,6 +56,8 @@ pub struct ToolStep {
     pub detail: String,
     #[serde(default)]
     pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub output: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +174,7 @@ pub struct App {
     pub resume_picker: Option<ResumePickerState>,
     pub pending_confirm: Option<ConfirmPrompt>,
     pub show_context_modal: bool,
+    pub show_step_logs: bool,
     pub setup_wizard: Option<SetupWizardState>,
     pub watch_state: Option<WatchState>,
 
@@ -234,6 +237,7 @@ impl App {
             resume_picker: None,
             pending_confirm: None,
             show_context_modal: false,
+            show_step_logs: false,
             setup_wizard: None,
             watch_state: None,
             is_busy: false,
@@ -559,6 +563,7 @@ impl App {
                                 name: "update".to_string(),
                                 ok: true,
                                 summary: msg,
+                                detail: None,
                             });
                         }
                         Err(err) => {
@@ -612,6 +617,7 @@ impl App {
                         name: "inspect_repo".to_string(),
                         ok: out.ok,
                         summary: out.summary,
+                        detail: None,
                     });
                     let _ = tx.send(AgentUpdate::Finished);
                 });
@@ -999,6 +1005,7 @@ impl App {
                     status: StepStatus::Running,
                     detail,
                     duration_secs: None,
+                    output: None,
                 };
                 if let Some(last) = self
                     .feed
@@ -1017,7 +1024,12 @@ impl App {
                     self.scroll_from_bottom = 0;
                 }
             }
-            AgentUpdate::ToolDone { name, ok, summary } => {
+            AgentUpdate::ToolDone {
+                name,
+                ok,
+                summary,
+                detail,
+            } => {
                 self.is_streaming_reply = false;
                 let elapsed = self.step_started_at.take().map(|t| t.elapsed().as_secs_f64());
                 let new_status = if ok {
@@ -1039,12 +1051,14 @@ impl App {
                         step.status = new_status;
                         step.detail = summary;
                         step.duration_secs = elapsed;
+                        step.output = detail;
                     } else {
                         last.steps.push(ToolStep {
                             name,
                             status: new_status,
                             detail: summary,
                             duration_secs: elapsed,
+                            output: detail,
                         });
                     }
                     self.scroll_from_bottom = 0;
@@ -1054,7 +1068,7 @@ impl App {
                     } else {
                         FeedKind::Error
                     };
-                    self.push_feed(kind, format!("{name}: {summary}"), None);
+                    self.push_feed(kind, format!("{name}: {summary}"), detail);
                 }
             }
             AgentUpdate::StreamDelta(delta) => {

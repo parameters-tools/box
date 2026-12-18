@@ -151,7 +151,13 @@ fn detect_ollama_model(base_url: &str) -> String {
 pub enum AgentUpdate {
     Status(String, f64),
     ToolStart { name: String, detail: String },
-    ToolDone { name: String, ok: bool, summary: String },
+    ToolDone {
+        name: String,
+        ok: bool,
+        summary: String,
+        #[allow(dead_code)]
+        detail: Option<String>,
+    },
     Confirm {
         title: String,
         detail: String,
@@ -383,6 +389,7 @@ pub async fn run_agent_task(
                                         name: step_name,
                                         ok: false,
                                         summary: e.clone(),
+                                        detail: None,
                                     });
                                     let mut tool_msg = json!({ "role": "tool", "content": e });
                                     if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
@@ -456,6 +463,7 @@ pub async fn run_agent_task(
                         name: step_name,
                         ok,
                         summary,
+                        detail: None,
                     });
 
                     let mut tool_msg = json!({
@@ -524,6 +532,7 @@ pub async fn run_agent_task(
                     name: name.clone(),
                     ok: false,
                     summary: msg.clone(),
+                    detail: None,
                 });
                 let mut tool_msg = json!({
                     "role": "tool",
@@ -608,6 +617,7 @@ pub async fn run_agent_task(
                         name: name.clone(),
                         ok: false,
                         summary: msg.clone(),
+                        detail: None,
                     });
                     let mut tool_msg = json!({
                         "role": "tool",
@@ -646,6 +656,7 @@ pub async fn run_agent_task(
                 name: name.clone(),
                 ok: tool_out.ok,
                 summary: tool_out.summary.clone(),
+                detail: extract_step_detail(&name, &tool_out.body),
             });
 
             if name == "docker_watch" && tool_out.ok {
@@ -804,6 +815,7 @@ pub async fn run_watch_subagent_and_report(
                 name: step_name,
                 ok: false,
                 summary: format!("HTTP error: {e}"),
+                detail: None,
             });
             let _ = tx.send(AgentUpdate::Finished);
             return;
@@ -835,6 +847,7 @@ pub async fn run_watch_subagent_and_report(
                 name: step_name,
                 ok: true,
                 summary: format!("Incident report ready for {container}"),
+                detail: None,
             });
             rep
         }
@@ -843,6 +856,7 @@ pub async fn run_watch_subagent_and_report(
                 name: step_name,
                 ok: false,
                 summary: format!("Watcher error: {e}"),
+                detail: None,
             });
             format!("Watcher subagent failed ({e}). Raw reason: {reason}")
         }
@@ -1016,6 +1030,26 @@ fn extract_assistant_text(msg: &Value) -> String {
         }
     }
     raw.to_string()
+}
+
+fn extract_step_detail(tool_name: &str, body: &str) -> Option<String> {
+    if let Some((_, diff)) = body.split_once("\n\nDiff:\n") {
+        let d = diff.trim();
+        if !d.is_empty() {
+            return Some(d.to_string());
+        }
+    }
+    if matches!(
+        tool_name,
+        "docker_build" | "docker_test" | "docker_compose_up" | "docker_exec"
+    ) {
+        let lines: Vec<&str> = body.trim().lines().collect();
+        if !lines.is_empty() {
+            let start = lines.len().saturating_sub(24);
+            return Some(lines[start..].join("\n"));
+        }
+    }
+    None
 }
 
 fn summarize_tool_args(name: &str, args: &Value) -> String {

@@ -232,6 +232,9 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.copy_last_response();
         }
+        KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.show_step_logs = !app.show_step_logs;
+        }
         KeyCode::Up => {
             if ac_open {
                 let len = ac_matches.len();

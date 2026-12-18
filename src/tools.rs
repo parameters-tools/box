@@ -809,6 +809,59 @@ fn tool_read_file(workspace: &Path, rel: &str) -> ToolOutput {
     }
 }
 
+fn compact_line_diff(old: &str, new: &str, max_lines: usize) -> Option<String> {
+    if old == new {
+        return None;
+    }
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut out = Vec::new();
+    let mut o_idx = 0usize;
+    let mut n_idx = 0usize;
+
+    while o_idx < old_lines.len() || n_idx < new_lines.len() {
+        if out.len() >= max_lines {
+            out.push("... (diff truncated)".to_string());
+            break;
+        }
+        match (old_lines.get(o_idx), new_lines.get(n_idx)) {
+            (Some(&ol), Some(&nl)) if ol == nl => {
+                o_idx += 1;
+                n_idx += 1;
+            }
+            (Some(&ol), Some(&nl)) => {
+                if new_lines.get(n_idx + 1).is_some_and(|&x| x == ol) {
+                    out.push(format!("+ {nl}"));
+                    n_idx += 1;
+                } else if old_lines.get(o_idx + 1).is_some_and(|&x| x == nl) {
+                    out.push(format!("- {ol}"));
+                    o_idx += 1;
+                } else {
+                    out.push(format!("- {ol}"));
+                    out.push(format!("+ {nl}"));
+                    o_idx += 1;
+                    n_idx += 1;
+                }
+            }
+            (Some(&ol), None) => {
+                out.push(format!("- {ol}"));
+                o_idx += 1;
+            }
+            (None, Some(&nl)) => {
+                out.push(format!("+ {nl}"));
+                n_idx += 1;
+            }
+            (None, None) => break,
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join("\n"))
+    }
+}
+
 fn tool_write_dockerfile(
     workspace: &Path,
     dockerfile: &str,
@@ -823,6 +876,7 @@ fn tool_write_dockerfile(
     }
 
     let df_path = workspace.join("Dockerfile");
+    let prev = std::fs::read_to_string(&df_path).ok();
     if let Err(e) = std::fs::write(&df_path, dockerfile) {
         return ToolOutput {
             ok: false,
@@ -841,10 +895,15 @@ fn tool_write_dockerfile(
         }
     }
 
+    let body = match prev.as_deref().and_then(|old| compact_line_diff(old, dockerfile, 30)) {
+        Some(diff) => format!("{msg}\n\nDiff:\n{diff}"),
+        None => msg.clone(),
+    };
+
     ToolOutput {
         ok: true,
-        summary: msg.clone(),
-        body: msg,
+        summary: msg,
+        body,
     }
 }
 
@@ -1790,13 +1849,18 @@ fn tool_write_compose(workspace: &Path, compose_yaml: &str) -> ToolOutput {
         };
     }
     let path = workspace.join("docker-compose.yml");
+    let prev = std::fs::read_to_string(&path).ok();
     match std::fs::write(&path, compose_yaml) {
         Ok(()) => {
             let msg = format!("Wrote docker-compose.yml ({} lines)", compose_yaml.lines().count());
+            let body = match prev.as_deref().and_then(|old| compact_line_diff(old, compose_yaml, 30)) {
+                Some(diff) => format!("{msg}\n\nDiff:\n{diff}"),
+                None => msg.clone(),
+            };
             ToolOutput {
                 ok: true,
-                summary: msg.clone(),
-                body: msg,
+                summary: msg,
+                body,
             }
         }
         Err(e) => ToolOutput {
@@ -2074,13 +2138,18 @@ fn tool_write_project_file(workspace: &Path, rel: &str, content: &str) -> ToolOu
         }
     }
 
+    let prev = std::fs::read_to_string(&path).ok();
     match std::fs::write(&path, content) {
         Ok(()) => {
             let msg = format!("Wrote {rel} ({} lines)", content.lines().count());
+            let body = match prev.as_deref().and_then(|old| compact_line_diff(old, content, 30)) {
+                Some(diff) => format!("{msg}\n\nDiff:\n{diff}"),
+                None => msg.clone(),
+            };
             ToolOutput {
                 ok: true,
-                summary: msg.clone(),
-                body: msg,
+                summary: msg,
+                body,
             }
         }
         Err(e) => ToolOutput {

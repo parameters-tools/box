@@ -230,7 +230,8 @@ fn render_feed(f: &mut Frame, area: Rect, app: &App) {
             }
             FeedKind::StepTree => {
                 let count = entry.steps.len();
-                lines.push(Line::from(vec![
+                let has_logs = entry.steps.iter().any(|s| s.output.is_some());
+                let mut header_spans = vec![
                     Span::styled(" ● ", Style::default().fg(ACCENT)),
                     Span::styled(
                         format!("Steps ({count})"),
@@ -238,7 +239,18 @@ fn render_feed(f: &mut Frame, area: Rect, app: &App) {
                             .fg(TEXT_PRIMARY)
                             .add_modifier(Modifier::BOLD),
                     ),
-                ]));
+                ];
+                if has_logs {
+                    header_spans.push(Span::styled(
+                        if app.show_step_logs {
+                            "  (Ctrl+O collapse logs)"
+                        } else {
+                            "  (Ctrl+O expand logs)"
+                        },
+                        Style::default().fg(TEXT_MUTED),
+                    ));
+                }
+                lines.push(Line::from(header_spans));
 
                 let spinner = app.current_spinner();
                 for (i, step) in entry.steps.iter().enumerate() {
@@ -280,6 +292,28 @@ fn render_feed(f: &mut Frame, area: Rect, app: &App) {
                         ));
                     }
                     lines.push(Line::from(spans));
+
+                    let is_diff = step.name.starts_with("write_");
+                    let show_output = step.output.is_some()
+                        && (app.show_step_logs || is_diff || step.status == StepStatus::Failed);
+                    if show_output {
+                        if let Some(out) = &step.output {
+                            let cont = if is_last { "      " } else { "   │  " };
+                            for raw_l in out.lines().take(24) {
+                                let line_style = if raw_l.starts_with("+ ") {
+                                    Style::default().fg(SUCCESS)
+                                } else if raw_l.starts_with("- ") {
+                                    Style::default().fg(ERROR)
+                                } else {
+                                    Style::default().fg(TEXT_MUTED)
+                                };
+                                lines.push(Line::from(vec![
+                                    Span::styled(cont, Style::default().fg(BORDER_DIM)),
+                                    Span::styled(format!("   {raw_l}"), line_style),
+                                ]));
+                            }
+                        }
+                    }
                 }
             }
             FeedKind::Success => {
