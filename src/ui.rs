@@ -3,7 +3,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 use std::borrow::Cow;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -43,7 +43,7 @@ const ASCII_BOX: &[&str] = &[
 pub fn render(f: &mut Frame, app: &mut App) {
     let area = f.area();
 
-    let inner_width = area.width.saturating_sub(6).max(10) as usize;
+    let inner_width = area.width.saturating_sub(5).max(1) as usize;
     let wrapped_lines = count_wrapped_lines(&app.input, inner_width).clamp(1, 5) as u16;
     let input_height = wrapped_lines + 2;
     let header_height = if area.height >= 20 { 9 } else { 4 };
@@ -140,12 +140,14 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
                     crate::app::PermissionMode::Plan => Color::Rgb(251, 191, 36),
                 };
                 spans.push(Span::styled(
-                    format!(
-                        "   Docker: {}   Mode: ",
-                        if app.docker_ok { "connected" } else { "offline" }
-                    ),
+                    "   Docker: ",
+                    Style::default().fg(TEXT_MUTED),
+                ));
+                spans.push(Span::styled(
+                    if app.docker_ok { "connected" } else { "offline" },
                     Style::default().fg(if app.docker_ok { SUCCESS } else { ERROR }),
                 ));
+                spans.push(Span::styled("   Mode: ", Style::default().fg(TEXT_MUTED)));
                 spans.push(Span::styled(
                     app.permission_mode.label(),
                     Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
@@ -198,33 +200,46 @@ fn render_feed_entry(
     spinner: &'static str,
     lines: &mut Vec<Line<'static>>,
 ) {
+    let content_w = width.saturating_sub(4).max(10) as usize;
     match entry.kind {
         FeedKind::UserPrompt => {
             lines.push(Line::from(""));
             let mut first = true;
             for text_line in entry.title.lines() {
-                if first {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            " ❯ ",
-                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(text_line.to_string(), Style::default().fg(TEXT_PRIMARY)),
-                    ]));
+                let (prefix, p_style) = if first {
                     first = false;
+                    (
+                        " ❯ ",
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    )
                 } else {
-                    lines.push(Line::from(vec![
-                        Span::raw("   "),
-                        Span::styled(text_line.to_string(), Style::default().fg(TEXT_PRIMARY)),
-                    ]));
-                }
+                    ("   ", Style::default())
+                };
+                push_wrapped_spans_styled(
+                    prefix,
+                    p_style,
+                    "   ",
+                    vec![Span::styled(
+                        text_line.to_string(),
+                        Style::default().fg(TEXT_PRIMARY),
+                    )],
+                    content_w,
+                    lines,
+                );
             }
         }
         FeedKind::Info => {
-            lines.push(Line::from(vec![
-                Span::styled(" ● ", Style::default().fg(ACCENT_SOFT)),
-                Span::styled(entry.title.clone(), Style::default().fg(TEXT_PRIMARY)),
-            ]));
+            push_wrapped_spans_styled(
+                " ● ",
+                Style::default().fg(ACCENT_SOFT),
+                "   ",
+                vec![Span::styled(
+                    entry.title.clone(),
+                    Style::default().fg(TEXT_PRIMARY),
+                )],
+                content_w,
+                lines,
+            );
         }
         FeedKind::StepTree => {
             let count = entry.steps.len();
@@ -314,16 +329,30 @@ fn render_feed_entry(
             }
         }
         FeedKind::Success => {
-            lines.push(Line::from(vec![
-                Span::styled(" ✓ ", Style::default().fg(SUCCESS)),
-                Span::styled(entry.title.clone(), Style::default().fg(SUCCESS)),
-            ]));
+            push_wrapped_spans_styled(
+                " ✓ ",
+                Style::default().fg(SUCCESS),
+                "   ",
+                vec![Span::styled(
+                    entry.title.clone(),
+                    Style::default().fg(SUCCESS),
+                )],
+                content_w,
+                lines,
+            );
         }
         FeedKind::Error => {
-            lines.push(Line::from(vec![
-                Span::styled(" ✗ ", Style::default().fg(ERROR)),
-                Span::styled(entry.title.clone(), Style::default().fg(ERROR)),
-            ]));
+            push_wrapped_spans_styled(
+                " ✗ ",
+                Style::default().fg(ERROR),
+                "   ",
+                vec![Span::styled(
+                    entry.title.clone(),
+                    Style::default().fg(ERROR),
+                )],
+                content_w,
+                lines,
+            );
         }
     }
 
@@ -376,7 +405,11 @@ fn render_feed(f: &mut Frame, area: Rect, app: &mut App) {
     let total_lines = cached_len + tail_lines.len();
     let viewport_h = area.height as usize;
     let max_scroll = total_lines.saturating_sub(viewport_h);
-    let scroll_top = max_scroll.saturating_sub((app.scroll_from_bottom as usize).min(max_scroll));
+    // Clamp stored scroll offset so repeated PgUp/ScrollUp past the top never creates a dead zone.
+    app.scroll_from_bottom = app
+        .scroll_from_bottom
+        .min(max_scroll.min(u16::MAX as usize) as u16);
+    let scroll_top = max_scroll.saturating_sub(app.scroll_from_bottom as usize);
     let win_end = (scroll_top + viewport_h).min(total_lines);
 
     // Only borrow visible lines for the current viewport (zero String cloning for cached lines).
@@ -523,13 +556,19 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
         )];
         spans.extend(shimmer_spans(&app.status_label, app.spinner_tick));
         spans.push(Span::styled(
-            format!(" ({elapsed:.1}s • Esc to cancel)  "),
+            format!(" ({elapsed:.1}s • Esc to cancel)"),
             Style::default().fg(TEXT_MUTED),
         ));
-        spans.push(Span::styled(
-            ctx_label,
-            Style::default().fg(ctx_color).add_modifier(Modifier::BOLD),
-        ));
+        let left_w: usize = spans.iter().map(|s| s.content.width()).sum();
+        let right_w = ctx_label.width();
+        if (area.width as usize) > left_w + right_w + 2 {
+            let pad = (area.width as usize).saturating_sub(left_w + right_w);
+            spans.push(Span::raw(" ".repeat(pad)));
+            spans.push(Span::styled(
+                ctx_label,
+                Style::default().fg(ctx_color).add_modifier(Modifier::BOLD),
+            ));
+        }
         f.render_widget(Paragraph::new(Line::from(spans)), area);
     } else {
         let left = Line::from(vec![
@@ -667,15 +706,95 @@ fn render_input_bar(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(para, inner);
 
     let cy = inner.y + (wrapped.cursor_row - scroll_y) as u16;
-    let cx = inner.x + 3 + wrapped.cursor_col as u16;
+    let raw_cx = inner.x + 3 + wrapped.cursor_col as u16;
+    let max_cx = inner.x + inner.width.saturating_sub(1);
+    let cx = raw_cx.min(max_cx);
     if app.resume_picker.is_none()
         && app.pending_confirm.is_none()
         && !app.show_context_modal
         && app.setup_wizard.is_none()
         && cy < inner.y + inner.height
-        && cx < inner.x + inner.width
+        && inner.width > 0
     {
         f.set_cursor_position((cx, cy));
+    }
+}
+
+fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {
+    let width = area.width.min(max_w);
+    let height = area.height.min(max_h);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    Rect::new(x, y, width, height)
+}
+
+fn truncate_to_width(s: &str, max_w: usize) -> String {
+    if s.width() <= max_w {
+        return s.to_string();
+    }
+    if max_w == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw + 1 > max_w {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out
+}
+
+fn tail_to_width(s: &str, max_w: usize) -> String {
+    if s.width() <= max_w {
+        return s.to_string();
+    }
+    if max_w <= 1 {
+        return "…".to_string();
+    }
+    let budget = max_w - 1;
+    let mut kept = Vec::new();
+    let mut w = 0usize;
+    for ch in s.chars().rev() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw > budget {
+            break;
+        }
+        kept.push(ch);
+        w += cw;
+    }
+    kept.reverse();
+    let mut out = String::with_capacity(1 + kept.len());
+    out.push('…');
+    out.extend(kept);
+    out
+}
+
+fn clamp_context_cells(sys: &mut usize, convo: &mut usize, tool: &mut usize, total: usize) {
+    while *sys + *convo + *tool > total {
+        // Trim the largest bucket first (keeping at least 1 cell for any non-zero bucket when possible).
+        let largest = (*sys).max(*convo).max(*tool);
+        if largest <= 1 {
+            if *tool > 0 {
+                *tool -= 1;
+            } else if *convo > 0 {
+                *convo -= 1;
+            } else if *sys > 0 {
+                *sys -= 1;
+            } else {
+                break;
+            }
+        } else if *tool == largest {
+            *tool -= 1;
+        } else if *convo == largest {
+            *convo -= 1;
+        } else {
+            *sys -= 1;
+        }
     }
 }
 
@@ -683,11 +802,7 @@ fn render_setup_modal(f: &mut Frame, area: Rect, wizard: &crate::app::SetupWizar
     use crate::app::SetupStep;
     use crate::config::ALL_PRESETS;
 
-    let width = area.width.min(68).max(42);
-    let height = 14u16;
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let modal = Rect::new(x, y, width, height);
+    let modal = centered_rect(area, 68, 14);
 
     f.render_widget(Clear, modal);
     let block = Block::default()
@@ -765,10 +880,16 @@ fn render_setup_modal(f: &mut Frame, area: Rect, wizard: &crate::app::SetupWizar
             );
         }
         SetupStep::EnterKey => {
+            let max_field_w = (inner.width as usize).saturating_sub(6).max(8);
             let masked = if wizard.api_key.is_empty() {
                 "paste your API key...".to_string()
             } else {
-                "*".repeat(wizard.api_key.chars().count().min(36))
+                "*".repeat(wizard.api_key.chars().count().min(max_field_w))
+            };
+            let cursor_col = if wizard.api_key.is_empty() {
+                0
+            } else {
+                masked.width()
             };
             let lines = vec![
                 Line::from(""),
@@ -781,7 +902,7 @@ fn render_setup_modal(f: &mut Frame, area: Rect, wizard: &crate::app::SetupWizar
                 ]),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  Enter API Key (stored in ~/.config/box/config.json with 0600 perms):",
+                    "  Enter API Key (saved to ~/.config/box/config.json, 0600):",
                     Style::default().fg(TEXT_PRIMARY),
                 )),
                 Line::from(""),
@@ -803,8 +924,16 @@ fn render_setup_modal(f: &mut Frame, area: Rect, wizard: &crate::app::SetupWizar
                 )),
             ];
             f.render_widget(Paragraph::new(Text::from(lines)), inner);
+            let cx = inner.x + 4 + (cursor_col as u16).min(inner.width.saturating_sub(5));
+            let cy = inner.y + 5;
+            if cy < inner.y + inner.height && cx < inner.x + inner.width {
+                f.set_cursor_position((cx, cy));
+            }
         }
         SetupStep::EnterModel => {
+            let max_field_w = (inner.width as usize).saturating_sub(6).max(8);
+            let display_model = tail_to_width(&wizard.model, max_field_w);
+            let cursor_col = display_model.width();
             let lines = vec![
                 Line::from(""),
                 Line::from(vec![
@@ -822,7 +951,7 @@ fn render_setup_modal(f: &mut Frame, area: Rect, wizard: &crate::app::SetupWizar
                 Line::from(""),
                 Line::from(vec![
                     Span::styled("  ❯ ", Style::default().fg(ACCENT)),
-                    Span::styled(wizard.model.clone(), Style::default().fg(TEXT_PRIMARY)),
+                    Span::styled(display_model, Style::default().fg(TEXT_PRIMARY)),
                 ]),
                 Line::from(""),
                 Line::from(Span::styled(
@@ -831,8 +960,16 @@ fn render_setup_modal(f: &mut Frame, area: Rect, wizard: &crate::app::SetupWizar
                 )),
             ];
             f.render_widget(Paragraph::new(Text::from(lines)), inner);
+            let cx = inner.x + 4 + (cursor_col as u16).min(inner.width.saturating_sub(5));
+            let cy = inner.y + 5;
+            if cy < inner.y + inner.height && cx < inner.x + inner.width {
+                f.set_cursor_position((cx, cy));
+            }
         }
         SetupStep::EnterBaseUrl => {
+            let max_field_w = (inner.width as usize).saturating_sub(6).max(8);
+            let display_url = tail_to_width(&wizard.base_url, max_field_w);
+            let cursor_col = display_url.width();
             let lines = vec![
                 Line::from(""),
                 Line::from(Span::styled(
@@ -842,7 +979,7 @@ fn render_setup_modal(f: &mut Frame, area: Rect, wizard: &crate::app::SetupWizar
                 Line::from(""),
                 Line::from(vec![
                     Span::styled("  ❯ ", Style::default().fg(ACCENT)),
-                    Span::styled(wizard.base_url.clone(), Style::default().fg(TEXT_PRIMARY)),
+                    Span::styled(display_url, Style::default().fg(TEXT_PRIMARY)),
                 ]),
                 Line::from(""),
                 Line::from(Span::styled(
@@ -851,6 +988,11 @@ fn render_setup_modal(f: &mut Frame, area: Rect, wizard: &crate::app::SetupWizar
                 )),
             ];
             f.render_widget(Paragraph::new(Text::from(lines)), inner);
+            let cx = inner.x + 4 + (cursor_col as u16).min(inner.width.saturating_sub(5));
+            let cy = inner.y + 3;
+            if cy < inner.y + inner.height && cx < inner.x + inner.width {
+                f.set_cursor_position((cx, cy));
+            }
         }
     }
 }
@@ -864,11 +1006,7 @@ fn fmt_k_tokens(tokens: u64) -> String {
 }
 
 fn render_context_modal(f: &mut Frame, area: Rect, app: &App) {
-    let width = area.width.min(72).max(46);
-    let height = 17u16;
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let modal = Rect::new(x, y, width, height);
+    let modal = centered_rect(area, 72, 16);
 
     f.render_widget(Clear, modal);
     let block = Block::default()
@@ -903,11 +1041,8 @@ fn render_context_modal(f: &mut Frame, area: Rect, app: &App) {
     if stats.tool_output_tokens > 0 && tool_cells == 0 {
         tool_cells = 1;
     }
-    let used_cells = (sys_cells + convo_cells + tool_cells).min(TOTAL_CELLS);
-    if sys_cells + convo_cells + tool_cells > TOTAL_CELLS {
-        let excess = (sys_cells + convo_cells + tool_cells) - TOTAL_CELLS;
-        sys_cells = sys_cells.saturating_sub(excess);
-    }
+    clamp_context_cells(&mut sys_cells, &mut convo_cells, &mut tool_cells, TOTAL_CELLS);
+    let used_cells = sys_cells + convo_cells + tool_cells;
 
     let mut grid_cells: Vec<Span<'static>> = Vec::with_capacity(TOTAL_CELLS);
     for idx in 0..TOTAL_CELLS {
@@ -1033,11 +1168,12 @@ fn render_context_modal(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_confirm_modal(f: &mut Frame, area: Rect, confirm: &crate::app::ConfirmPrompt) {
-    let width = area.width.min(62).max(36);
-    let height = 8u16;
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let modal = Rect::new(x, y, width, height);
+    let target_w = area.width.min(64);
+    let text_w = target_w.saturating_sub(4).max(1) as usize;
+    let detail_lines = count_wrapped_lines(&confirm.detail, text_w).clamp(1, 5) as u16;
+    let title_lines = count_wrapped_lines(&confirm.title, text_w).clamp(1, 2) as u16;
+    let desired_h = 5 + title_lines + detail_lines;
+    let modal = centered_rect(area, target_w, desired_h);
 
     f.render_widget(Clear, modal);
     let block = Block::default()
@@ -1094,7 +1230,10 @@ fn render_confirm_modal(f: &mut Frame, area: Rect, confirm: &crate::app::Confirm
         )),
     ];
 
-    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+    f.render_widget(
+        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 fn render_resume_picker(
@@ -1103,11 +1242,7 @@ fn render_resume_picker(
     app: &App,
     picker: &crate::app::ResumePickerState,
 ) {
-    let width = area.width.min(78).max(40);
-    let height = area.height.min(20).max(10);
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let modal = Rect::new(x, y, width, height);
+    let modal = centered_rect(area, 78, 20);
 
     f.render_widget(Clear, modal);
     let block = Block::default()
@@ -1154,6 +1289,17 @@ fn render_resume_picker(
     };
     let start = sel.saturating_sub(list_height.saturating_sub(1));
 
+    if filtered.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "  No matching conversations",
+                Style::default().fg(TEXT_MUTED),
+            ))),
+            chunks[1],
+        );
+        return;
+    }
+
     let items: Vec<ListItem> = filtered
         .iter()
         .skip(start)
@@ -1170,11 +1316,13 @@ fn render_resume_picker(
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| s.workspace.display().to_string());
-            let title_trim: String = s.title.chars().take(38).collect();
+            let clean_title = s.title.replace(['\r', '\n'], " ");
+            let title_trim = truncate_to_width(&clean_title, 38);
+            let title_pad = 40usize.saturating_sub(title_trim.width());
             ListItem::new(Line::from(vec![
                 Span::styled(marker, Style::default().fg(SUCCESS).bg(bg)),
                 Span::styled(
-                    format!("{:<40}", title_trim),
+                    format!("{title_trim}{}", " ".repeat(title_pad)),
                     Style::default()
                         .fg(if is_sel { ACCENT } else { TEXT_PRIMARY })
                         .bg(bg)
@@ -1208,7 +1356,7 @@ fn render_autocomplete(
     let start = sel.saturating_sub(max_visible.saturating_sub(1));
 
     let height = (max_visible as u16) + 2;
-    let width = input_area.width.min(72);
+    let width = input_area.width.min(80);
     let y = input_area.y.saturating_sub(height);
     let popup = Rect::new(input_area.x, y, width, height);
 
@@ -1241,7 +1389,7 @@ fn render_autocomplete(
                 Style::default().fg(TEXT_PRIMARY).bg(bg)
             };
             ListItem::new(Line::from(vec![
-                Span::styled(format!(" {:<18}", cmd.usage), name_style),
+                Span::styled(format!(" {:<23}", cmd.usage), name_style),
                 Span::styled(
                     cmd.description,
                     Style::default().fg(TEXT_MUTED).bg(bg),
@@ -1480,7 +1628,8 @@ fn render_markdown_detail(detail: &str, total_width: u16, out: &mut Vec<Line<'st
         }
 
         if let Some(heading) = trimmed
-            .strip_prefix("### ")
+            .strip_prefix("#### ")
+            .or_else(|| trimmed.strip_prefix("### "))
             .or_else(|| trimmed.strip_prefix("## "))
             .or_else(|| trimmed.strip_prefix("# "))
         {
@@ -1493,9 +1642,11 @@ fn render_markdown_detail(detail: &str, total_width: u16, out: &mut Vec<Line<'st
             continue;
         }
 
+        let indent_len = raw_line.len() - trimmed.len();
         let content_line: Cow<'_, str> =
             if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-                Cow::Owned(format!("• {rest}"))
+                let indent = &raw_line[..indent_len];
+                Cow::Owned(format!("{indent}• {rest}"))
             } else {
                 Cow::Borrowed(raw_line.as_ref())
             };
@@ -1646,16 +1797,19 @@ fn render_markdown_table(
         }
     }
 
-    // Clamp total table width if terminal is narrow
+    // Clamp total table width if terminal is narrow by shrinking the widest columns first.
     let overhead = col_count * 3 + 1;
     let avail = max_width.saturating_sub(overhead);
-    let total_w: usize = col_widths.iter().sum();
-    if total_w > avail && avail >= col_count * 3 {
-        let last = col_count - 1;
-        let other: usize = col_widths[..last].iter().sum();
-        if avail > other + 4 {
-            col_widths[last] = avail - other;
+    let mut total_w: usize = col_widths.iter().sum();
+    while total_w > avail {
+        let Some((idx, &w)) = col_widths.iter().enumerate().max_by_key(|&(_, &w)| w) else {
+            break;
+        };
+        if w <= 3 {
+            break;
         }
+        col_widths[idx] -= 1;
+        total_w -= 1;
     }
 
     let make_border = |left: &str, mid: &str, right: &str| -> String {
@@ -1734,10 +1888,28 @@ fn push_wrapped_spans(
     max_width: usize,
     out: &mut Vec<Line<'static>>,
 ) {
+    push_wrapped_spans_styled(
+        first_prefix,
+        Style::default().fg(BORDER_DIM),
+        rest_prefix,
+        spans,
+        max_width,
+        out,
+    );
+}
+
+fn push_wrapped_spans_styled(
+    first_prefix: &'static str,
+    first_prefix_style: Style,
+    rest_prefix: &'static str,
+    spans: Vec<Span<'static>>,
+    max_width: usize,
+    out: &mut Vec<Line<'static>>,
+) {
     if spans.is_empty() {
         out.push(Line::from(vec![Span::styled(
             first_prefix,
-            Style::default().fg(BORDER_DIM),
+            first_prefix_style,
         )]));
         return;
     }
@@ -1787,7 +1959,7 @@ fn push_wrapped_spans(
 
     let mut current_spans: Vec<Span<'static>> = vec![Span::styled(
         first_prefix,
-        Style::default().fg(BORDER_DIM),
+        first_prefix_style,
     )];
     let mut current_w = 0usize;
 
@@ -1935,5 +2107,38 @@ mod tests {
         let texts: Vec<&str> = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(texts, vec!["in image ", "and", " compose"]);
         assert!(spans[1].style.add_modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn centered_rect_stays_within_small_area() {
+        let small = Rect::new(0, 0, 20, 6);
+        let modal = centered_rect(small, 72, 16);
+        assert!(modal.x + modal.width <= small.width);
+        assert!(modal.y + modal.height <= small.height);
+    }
+
+    #[test]
+    fn clamp_context_cells_preserves_nonzero_sys_bucket() {
+        let (mut sys, mut convo, mut tool) = (2, 25, 25);
+        clamp_context_cells(&mut sys, &mut convo, &mut tool, 40);
+        assert_eq!(sys + convo + tool, 40);
+        assert!(sys >= 1);
+    }
+
+    #[test]
+    fn preserves_nested_bullet_indentation() {
+        let mut out = Vec::new();
+        render_markdown_detail("- parent\n  - child", 60, &mut out);
+        let lines: Vec<String> = out
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(lines[1].contains("  • child"), "got: {:?}", lines);
+    }
+
+    #[test]
+    fn truncate_and_tail_respect_width() {
+        assert_eq!(truncate_to_width("abcdef", 4), "abc…");
+        assert_eq!(tail_to_width("https://example.com/v1/chat", 10), "…m/v1/chat");
     }
 }

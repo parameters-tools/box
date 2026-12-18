@@ -210,7 +210,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 let chosen = ac_matches[app.autocomplete_idx.min(ac_matches.len() - 1)].name;
                 app.input = chosen.to_string();
                 app.cursor = app.input.len();
-                if chosen == "/dir" || chosen == "/model" {
+                if chosen == "/dir" || chosen == "/model" || chosen == "/watch" {
                     app.insert_char(' ');
                 } else {
                     app.submit();
