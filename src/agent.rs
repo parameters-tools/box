@@ -18,6 +18,12 @@ use crate::tools::{
     WatchSnapshot, execute_tool, resolve_safe_subdir, tool_definitions, tool_definitions_filtered,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentPhase {
+    Plan,
+    Execute,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmProvider {
     SarvamAi,
@@ -198,7 +204,7 @@ You have 22 focused tools:
 15. docker_compose_down: stop and remove multi-container stack (`docker compose down`).
 16. docker_exec: execute a command inside a running container (`docker exec`).
 17. docker_prune: reclaim disk space by pruning unused Docker images, containers, or build cache.
-18. spawn_subagent: delegate a focused task (e.g. auditing a subdirectory, debugging logs, or containerizing one service) to an isolated subagent and receive its concise report.
+18. spawn_subagent: delegate a focused task (`role`, `task`, `subdir?`, `read_only?`, `phase?`, `approved_plan?`) to an isolated subagent.
 19. docker_compose_logs: tail logs across services in the project's Compose stack.
 20. write_project_file: write or update a config/app file inside the workspace (e.g. nginx.conf, entrypoint.sh, .env.example).
 21. check_host_port: check if a localhost port is free or already in use.
@@ -208,6 +214,7 @@ Rules:
 - Strictly follow the user's actual request. Do NOT perform unrequested write, build, stop, or remove actions.
 - If the user only asks to inspect, read, check, or explain (e.g. 'inspect the Dockerfile' or 'inspect running containers'), ONLY use read-only tools (inspect_repo, read_file, docker_list, docker_disk_usage, docker_inspect) and answer directly without modifying files or building/running containers.
 - Only run the full write_dockerfile -> docker_build -> docker_test workflow when the user explicitly asks to dockerize, containerize, build, or test the app.
+- When delegating mutating/deployment tasks to multiple subagents: first spawn them with `phase: \"plan\"` so each subagent inspects and returns its proposed plan (files to edit, ports, container names, image tags). Review all plans for conflicts (file overlaps, port collisions, duplicate container/image names), resolve/update any conflicting plans, and then re-spawn with `phase: \"execute\"` and `approved_plan` so each subagent executes its non-conflicting plan.
 - When building/fixing an app: inspect first, write a clean minimal Dockerfile + .dockerignore, build with docker_build (fixing errors if needed), test with docker_test, and summarize concisely.";
 
 pub async fn run_agent_task(
@@ -344,8 +351,25 @@ pub async fn run_agent_task(
                         .get("read_only")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let approved_plan = args
+                        .get("approved_plan")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let phase = match args.get("phase").and_then(|v| v.as_str()) {
+                        Some("execute") => SubagentPhase::Execute,
+                        Some("plan") => SubagentPhase::Plan,
+                        _ if read_only || approved_plan.is_some() => SubagentPhase::Execute,
+                        _ => SubagentPhase::Plan,
+                    };
 
-                    let step_name = format!("subagent[{role}]");
+                    let phase_tag = match phase {
+                        SubagentPhase::Plan if !read_only => ":plan",
+                        SubagentPhase::Execute if approved_plan.is_some() => ":exec",
+                        _ => "",
+                    };
+                    let step_name = format!("subagent[{role}{phase_tag}]");
                     let sub_ws = match args.get("subdir").and_then(|v| v.as_str()) {
                         Some(rel) if !rel.trim().is_empty() => {
                             match resolve_safe_subdir(&workspace, rel.trim()) {
@@ -380,19 +404,53 @@ pub async fn run_agent_task(
                         detail: preview,
                     });
 
-                    let sub_mode = if read_only || permission_mode == PermissionMode::Plan {
+                    let sub_mode = if read_only
+                        || phase == SubagentPhase::Plan
+                        || permission_mode == PermissionMode::Plan
+                    {
                         PermissionMode::Plan
                     } else {
                         PermissionMode::Auto
                     };
 
-                    let (ok, summary, report) =
-                        match run_subagent_task(&client, &config, sub_ws, &role, &task, sub_mode)
-                            .await
-                        {
-                            Ok(rep) => (true, format!("{role} completed"), rep),
-                            Err(e) => (false, format!("{role} failed: {e}"), e),
-                        };
+                    let sub_task = match (&phase, &approved_plan) {
+                        (SubagentPhase::Plan, _) if !read_only => format!(
+                            "PLANNING PHASE ONLY (do NOT write files or run/modify containers).\n\
+                             Task: {task}\n\n\
+                             Inspect the workspace/containers and return a structured Execution Plan for the Master Agent with:\n\
+                             1. Files to create/modify (exact paths)\n\
+                             2. Ports, container names, and image tags to use\n\
+                             3. Ordered execution steps & verification check."
+                        ),
+                        (SubagentPhase::Execute, Some(plan)) => format!(
+                            "EXECUTION PHASE (Master Agent approved/updated plan).\n\
+                             Original Task: {task}\n\n\
+                             Approved Plan (follow this strictly so your work does not conflict with sibling subagents):\n\
+                             {plan}"
+                        ),
+                        _ => task.clone(),
+                    };
+
+                    let (ok, summary, report) = match run_subagent_task(
+                        &client,
+                        &config,
+                        sub_ws,
+                        &role,
+                        &sub_task,
+                        sub_mode,
+                    )
+                    .await
+                    {
+                        Ok(rep) => {
+                            let label = if phase == SubagentPhase::Plan && !read_only {
+                                format!("{role} plan ready")
+                            } else {
+                                format!("{role} completed")
+                            };
+                            (true, label, rep)
+                        }
+                        Err(e) => (false, format!("{role} failed: {e}"), e),
+                    };
 
                     let _ = tx.send(AgentUpdate::ToolDone {
                         name: step_name,

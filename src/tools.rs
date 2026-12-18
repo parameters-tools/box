@@ -469,6 +469,15 @@ pub fn tool_definitions_filtered(include_subagent: bool) -> Value {
                         "read_only": {
                             "type": "boolean",
                             "description": "Run the subagent in read-only Plan mode (default false)."
+                        },
+                        "phase": {
+                            "type": "string",
+                            "enum": ["plan", "execute"],
+                            "description": "Subagent phase: 'plan' generates a non-mutating execution plan (files, ports, containers, steps) for Master Agent review; 'execute' runs the Master-approved plan."
+                        },
+                        "approved_plan": {
+                            "type": "string",
+                            "description": "Updated/approved plan from the Master Agent for phase='execute'."
                         }
                     },
                     "required": ["role", "task"]
@@ -2154,7 +2163,15 @@ mod tests {
     #[test]
     fn tool_definitions_has_twentytwo_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.as_array().unwrap().len(), 22);
+        let arr = defs.as_array().unwrap();
+        assert_eq!(arr.len(), 22);
+        let sub_tool = arr
+            .iter()
+            .find(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("spawn_subagent"))
+            .unwrap();
+        let props = sub_tool.pointer("/function/parameters/properties").unwrap();
+        assert!(props.get("phase").is_some());
+        assert!(props.get("approved_plan").is_some());
         let sub = tool_definitions_filtered(false);
         assert_eq!(sub.as_array().unwrap().len(), 21);
     }
