@@ -149,6 +149,21 @@ impl ResumePickerState {
     }
 }
 
+#[derive(Default)]
+pub struct FeedRenderCache {
+    pub rendered_entries: usize,
+    pub width: u16,
+    pub show_step_logs: bool,
+    pub lines: Vec<ratatui::text::Line<'static>>,
+}
+
+impl FeedRenderCache {
+    pub fn invalidate(&mut self) {
+        self.rendered_entries = 0;
+        self.lines.clear();
+    }
+}
+
 pub struct App {
     pub input: String,
     pub cursor: usize,
@@ -156,6 +171,7 @@ pub struct App {
     pub history_idx: Option<usize>,
 
     pub feed: Vec<FeedEntry>,
+    pub feed_cache: FeedRenderCache,
     pub scroll_from_bottom: u16,
 
     pub workspace: PathBuf,
@@ -221,6 +237,7 @@ impl App {
             input_history: Vec::new(),
             history_idx: None,
             feed,
+            feed_cache: FeedRenderCache::default(),
             scroll_from_bottom: 0,
             workspace,
             docker_ok,
@@ -701,6 +718,7 @@ impl App {
                 self.total_usage = TokenUsage::default();
                 self.refresh_context_stats();
                 self.feed.clear();
+                self.feed_cache.invalidate();
                 self.scroll_from_bottom = 0;
                 self.push_feed(
                     FeedKind::Info,
@@ -747,6 +765,7 @@ impl App {
                 self.refresh_context_stats();
                 self.session_title.clear();
                 self.feed.clear();
+                self.feed_cache.invalidate();
                 self.scroll_from_bottom = 0;
                 self.push_feed(FeedKind::Info, "Transcript & memory cleared", None);
             }
@@ -810,6 +829,7 @@ impl App {
         self.last_usage = None;
         self.refresh_context_stats();
         self.feed = data.feed;
+        self.feed_cache.invalidate();
         self.scroll_from_bottom = 0;
         self.push_feed(
             FeedKind::Success,

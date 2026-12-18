@@ -1,8 +1,21 @@
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::process::Command;
+
+fn http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
 
 /// Check if Docker daemon is reachable.
 pub fn check_docker_daemon() -> bool {
@@ -1035,20 +1048,19 @@ async fn tool_docker_test(
     // Wait briefly for server startup
     tokio::time::sleep(Duration::from_millis(1800)).await;
 
-    // Check if container is still running
-    let inspect_out = Command::new("docker")
-        .args(["inspect", "-f", "{{.State.Running}}", &container_id])
-        .output()
-        .await;
+    // Check if container is still running and fetch recent logs in parallel
+    let (inspect_out, logs_out) = tokio::join!(
+        Command::new("docker")
+            .args(["inspect", "-f", "{{.State.Running}}", &container_id])
+            .output(),
+        Command::new("docker")
+            .args(["logs", "--tail", "40", &container_id])
+            .output()
+    );
     let is_running = inspect_out
         .as_ref()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
         .unwrap_or(false);
-
-    let logs_out = Command::new("docker")
-        .args(["logs", "--tail", "40", &container_id])
-        .output()
-        .await;
     let logs = logs_out
         .map(|o| {
             format!(
@@ -1080,11 +1092,7 @@ async fn tool_docker_test(
                     format!("/{path}")
                 };
                 let url = format!("http://127.0.0.1:{}{normalized}", host_port.trim());
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(5))
-                    .build()
-                    .ok();
-                if let Some(c) = client {
+                if let Some(c) = http_client() {
                     match c.get(&url).send().await {
                         Ok(resp) => {
                             let status = resp.status();
@@ -1134,23 +1142,23 @@ async fn tool_docker_test(
 }
 
 async fn tool_docker_list(filter: Option<&str>) -> ToolOutput {
-    let images_out = Command::new("docker")
-        .args([
-            "images",
-            "--format",
-            "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}",
-        ])
-        .output()
-        .await;
-    let ps_out = Command::new("docker")
-        .args([
-            "ps",
-            "-a",
-            "--format",
-            "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.ID}}",
-        ])
-        .output()
-        .await;
+    let (images_out, ps_out) = tokio::join!(
+        Command::new("docker")
+            .args([
+                "images",
+                "--format",
+                "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}",
+            ])
+            .output(),
+        Command::new("docker")
+            .args([
+                "ps",
+                "-a",
+                "--format",
+                "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.ID}}",
+            ])
+            .output()
+    );
 
     let f = filter.map(|s| s.trim().to_lowercase()).unwrap_or_default();
 
@@ -1527,50 +1535,54 @@ async fn tool_docker_inspect(container: &str, include_logs: bool, tail: u32) -> 
         })
         .unwrap_or_default();
 
-    let stats_line = if running {
-        Command::new("docker")
-            .args([
-                "stats",
-                "--no-stream",
-                "--format",
-                "CPU: {{.CPUPerc}} | Mem: {{.MemUsage}} ({{.MemPerc}}) | Net: {{.NetIO}} | PIDs: {{.PIDs}}",
-                container,
-            ])
-            .output()
-            .await
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "unavailable".to_string())
-    } else {
-        "container not running".to_string()
+    let tail_str = tail.to_string();
+    let stats_fut = async {
+        if running {
+            Command::new("docker")
+                .args([
+                    "stats",
+                    "--no-stream",
+                    "--format",
+                    "CPU: {{.CPUPerc}} | Mem: {{.MemUsage}} ({{.MemPerc}}) | Net: {{.NetIO}} | PIDs: {{.PIDs}}",
+                    container,
+                ])
+                .output()
+                .await
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unavailable".to_string())
+        } else {
+            "container not running".to_string()
+        }
     };
-
-    let logs_section = if include_logs {
-        let tail_str = tail.to_string();
-        Command::new("docker")
-            .args(["logs", "--tail", &tail_str, container])
-            .output()
-            .await
-            .ok()
-            .map(|o| {
-                let text = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                );
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    "(no logs)".to_string()
-                } else {
-                    trimmed.to_string()
-                }
-            })
-            .unwrap_or_else(|| "(failed to read logs)".to_string())
-    } else {
-        "(skipped)".to_string()
+    let logs_fut = async {
+        if include_logs {
+            Command::new("docker")
+                .args(["logs", "--tail", &tail_str, container])
+                .output()
+                .await
+                .ok()
+                .map(|o| {
+                    let text = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        "(no logs)".to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                })
+                .unwrap_or_else(|| "(failed to read logs)".to_string())
+        } else {
+            "(skipped)".to_string()
+        }
     };
+    let (stats_line, logs_section) = tokio::join!(stats_fut, logs_fut);
 
     let summary = format!("Inspected {name} ({status}, health: {health})");
     let body = format!(
@@ -2186,14 +2198,14 @@ fn tool_check_host_port(port: u16) -> ToolOutput {
 }
 
 async fn tool_docker_network_volume_list() -> ToolOutput {
-    let nets = Command::new("docker")
-        .args(["network", "ls", "--format", "{{.Name}}\t{{.Driver}}\t{{.Scope}}"])
-        .output()
-        .await;
-    let vols = Command::new("docker")
-        .args(["volume", "ls", "--format", "{{.Name}}\t{{.Driver}}"])
-        .output()
-        .await;
+    let (nets, vols) = tokio::join!(
+        Command::new("docker")
+            .args(["network", "ls", "--format", "{{.Name}}\t{{.Driver}}\t{{.Scope}}"])
+            .output(),
+        Command::new("docker")
+            .args(["volume", "ls", "--format", "{{.Name}}\t{{.Driver}}"])
+            .output()
+    );
 
     let net_str = nets
         .ok()

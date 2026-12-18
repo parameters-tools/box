@@ -5,9 +5,10 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph},
 };
-use unicode_width::UnicodeWidthStr;
+use std::borrow::Cow;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, FeedKind, StepStatus};
+use crate::app::{App, FeedEntry, FeedKind, StepStatus};
 use crate::commands::matching_commands;
 
 // Claude Code Orange / Terracotta palette (#DA7756 / #EBA07D) + dark neutral frame
@@ -190,159 +191,215 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
-fn render_feed(f: &mut Frame, area: Rect, app: &App) {
-    let mut lines: Vec<Line> = Vec::new();
-
-    for entry in &app.feed {
-        match entry.kind {
-            FeedKind::UserPrompt => {
-                lines.push(Line::from(""));
-                let mut first = true;
-                for text_line in entry.title.lines() {
-                    if first {
-                        lines.push(Line::from(vec![
-                            Span::styled(
-                                " ❯ ",
-                                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                text_line.to_string(),
-                                Style::default().fg(TEXT_PRIMARY),
-                            ),
-                        ]));
-                        first = false;
-                    } else {
-                        lines.push(Line::from(vec![
-                            Span::raw("   "),
-                            Span::styled(
-                                text_line.to_string(),
-                                Style::default().fg(TEXT_PRIMARY),
-                            ),
-                        ]));
-                    }
+fn render_feed_entry(
+    entry: &FeedEntry,
+    width: u16,
+    show_step_logs: bool,
+    spinner: &'static str,
+    lines: &mut Vec<Line<'static>>,
+) {
+    match entry.kind {
+        FeedKind::UserPrompt => {
+            lines.push(Line::from(""));
+            let mut first = true;
+            for text_line in entry.title.lines() {
+                if first {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            " ❯ ",
+                            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(text_line.to_string(), Style::default().fg(TEXT_PRIMARY)),
+                    ]));
+                    first = false;
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::raw("   "),
+                        Span::styled(text_line.to_string(), Style::default().fg(TEXT_PRIMARY)),
+                    ]));
                 }
             }
-            FeedKind::Info => {
-                lines.push(Line::from(vec![
-                    Span::styled(" ● ", Style::default().fg(ACCENT_SOFT)),
-                    Span::styled(entry.title.clone(), Style::default().fg(TEXT_PRIMARY)),
-                ]));
+        }
+        FeedKind::Info => {
+            lines.push(Line::from(vec![
+                Span::styled(" ● ", Style::default().fg(ACCENT_SOFT)),
+                Span::styled(entry.title.clone(), Style::default().fg(TEXT_PRIMARY)),
+            ]));
+        }
+        FeedKind::StepTree => {
+            let count = entry.steps.len();
+            let has_logs = entry.steps.iter().any(|s| s.output.is_some());
+            let mut header_spans = vec![
+                Span::styled(" ● ", Style::default().fg(ACCENT)),
+                Span::styled(
+                    format!("Steps ({count})"),
+                    Style::default()
+                        .fg(TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if has_logs {
+                header_spans.push(Span::styled(
+                    if show_step_logs {
+                        "  (Ctrl+O collapse logs)"
+                    } else {
+                        "  (Ctrl+O expand logs)"
+                    },
+                    Style::default().fg(TEXT_MUTED),
+                ));
             }
-            FeedKind::StepTree => {
-                let count = entry.steps.len();
-                let has_logs = entry.steps.iter().any(|s| s.output.is_some());
-                let mut header_spans = vec![
-                    Span::styled(" ● ", Style::default().fg(ACCENT)),
+            lines.push(Line::from(header_spans));
+
+            for (i, step) in entry.steps.iter().enumerate() {
+                let is_last = i + 1 == count;
+                let branch = if is_last { "   └─ " } else { "   ├─ " };
+                let (icon, icon_color) = match step.status {
+                    StepStatus::Running => (spinner, ACCENT),
+                    StepStatus::Success => ("✓", SUCCESS),
+                    StepStatus::Failed => ("✗", ERROR),
+                };
+
+                let mut spans = vec![
+                    Span::styled(branch, Style::default().fg(BORDER_DIM)),
                     Span::styled(
-                        format!("Steps ({count})"),
+                        format!("{icon} "),
+                        Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{:<18}", step.name),
                         Style::default()
-                            .fg(TEXT_PRIMARY)
+                            .fg(ACCENT_SOFT)
                             .add_modifier(Modifier::BOLD),
                     ),
                 ];
-                if has_logs {
-                    header_spans.push(Span::styled(
-                        if app.show_step_logs {
-                            "  (Ctrl+O collapse logs)"
-                        } else {
-                            "  (Ctrl+O expand logs)"
-                        },
+                if !step.detail.is_empty() {
+                    spans.push(Span::styled(
+                        step.detail.clone(),
+                        Style::default().fg(match step.status {
+                            StepStatus::Running => TEXT_MUTED,
+                            StepStatus::Success => TEXT_PRIMARY,
+                            StepStatus::Failed => ERROR,
+                        }),
+                    ));
+                }
+                if let Some(secs) = step.duration_secs {
+                    spans.push(Span::styled(
+                        format!("  ({secs:.1}s)"),
                         Style::default().fg(TEXT_MUTED),
                     ));
                 }
-                lines.push(Line::from(header_spans));
+                lines.push(Line::from(spans));
 
-                let spinner = app.current_spinner();
-                for (i, step) in entry.steps.iter().enumerate() {
-                    let is_last = i + 1 == count;
-                    let branch = if is_last { "   └─ " } else { "   ├─ " };
-                    let (icon, icon_color) = match step.status {
-                        StepStatus::Running => (spinner, ACCENT),
-                        StepStatus::Success => ("✓", SUCCESS),
-                        StepStatus::Failed => ("✗", ERROR),
-                    };
-
-                    let mut spans = vec![
-                        Span::styled(branch, Style::default().fg(BORDER_DIM)),
-                        Span::styled(
-                            format!("{icon} "),
-                            Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("{:<18}", step.name),
-                            Style::default()
-                                .fg(ACCENT_SOFT)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ];
-                    if !step.detail.is_empty() {
-                        spans.push(Span::styled(
-                            step.detail.clone(),
-                            Style::default().fg(match step.status {
-                                StepStatus::Running => TEXT_MUTED,
-                                StepStatus::Success => TEXT_PRIMARY,
-                                StepStatus::Failed => ERROR,
-                            }),
-                        ));
-                    }
-                    if let Some(secs) = step.duration_secs {
-                        spans.push(Span::styled(
-                            format!("  ({secs:.1}s)"),
-                            Style::default().fg(TEXT_MUTED),
-                        ));
-                    }
-                    lines.push(Line::from(spans));
-
-                    let is_diff = step.name.starts_with("write_");
-                    let show_output = step.output.is_some()
-                        && (app.show_step_logs || is_diff || step.status == StepStatus::Failed);
-                    if show_output {
-                        if let Some(out) = &step.output {
-                            let cont = if is_last { "      " } else { "   │  " };
-                            for raw_l in out.lines().take(24) {
-                                let line_style = if raw_l.starts_with("+ ") {
-                                    Style::default().fg(SUCCESS)
-                                } else if raw_l.starts_with("- ") {
-                                    Style::default().fg(ERROR)
-                                } else {
-                                    Style::default().fg(TEXT_MUTED)
-                                };
-                                lines.push(Line::from(vec![
-                                    Span::styled(cont, Style::default().fg(BORDER_DIM)),
-                                    Span::styled(format!("   {raw_l}"), line_style),
-                                ]));
-                            }
+                let is_diff = step.name.starts_with("write_");
+                let show_output = step.output.is_some()
+                    && (show_step_logs || is_diff || step.status == StepStatus::Failed);
+                if show_output {
+                    if let Some(out) = &step.output {
+                        let cont = if is_last { "      " } else { "   │  " };
+                        for raw_l in out.lines().take(24) {
+                            let line_style = if raw_l.starts_with("+ ") {
+                                Style::default().fg(SUCCESS)
+                            } else if raw_l.starts_with("- ") {
+                                Style::default().fg(ERROR)
+                            } else {
+                                Style::default().fg(TEXT_MUTED)
+                            };
+                            lines.push(Line::from(vec![
+                                Span::styled(cont, Style::default().fg(BORDER_DIM)),
+                                Span::styled(format!("   {raw_l}"), line_style),
+                            ]));
                         }
                     }
                 }
             }
-            FeedKind::Success => {
-                lines.push(Line::from(vec![
-                    Span::styled(" ✓ ", Style::default().fg(SUCCESS)),
-                    Span::styled(entry.title.clone(), Style::default().fg(SUCCESS)),
-                ]));
-            }
-            FeedKind::Error => {
-                lines.push(Line::from(vec![
-                    Span::styled(" ✗ ", Style::default().fg(ERROR)),
-                    Span::styled(entry.title.clone(), Style::default().fg(ERROR)),
-                ]));
-            }
         }
-
-        if let Some(detail) = &entry.detail {
-            render_markdown_detail(detail, area.width, &mut lines);
+        FeedKind::Success => {
+            lines.push(Line::from(vec![
+                Span::styled(" ✓ ", Style::default().fg(SUCCESS)),
+                Span::styled(entry.title.clone(), Style::default().fg(SUCCESS)),
+            ]));
+        }
+        FeedKind::Error => {
+            lines.push(Line::from(vec![
+                Span::styled(" ✗ ", Style::default().fg(ERROR)),
+                Span::styled(entry.title.clone(), Style::default().fg(ERROR)),
+            ]));
         }
     }
 
+    if let Some(detail) = &entry.detail {
+        render_markdown_detail(detail, width, lines);
+    }
+}
+
+fn render_feed(f: &mut Frame, area: Rect, app: &mut App) {
+    let spinner = app.current_spinner();
+    let show_step_logs = app.show_step_logs;
+
+    if app.feed_cache.width != area.width
+        || app.feed_cache.show_step_logs != show_step_logs
+        || app.feed_cache.rendered_entries > app.feed.len()
+    {
+        app.feed_cache.invalidate();
+        app.feed_cache.width = area.width;
+        app.feed_cache.show_step_logs = show_step_logs;
+    }
+
+    // Incrementally cache finalized entries (never cache the last entry, which may still mutate,
+    // and never cache a StepTree that still has a Running step).
+    let cacheable_end = app.feed.len().saturating_sub(1);
+    while app.feed_cache.rendered_entries < cacheable_end {
+        let entry = &app.feed[app.feed_cache.rendered_entries];
+        if matches!(entry.kind, FeedKind::StepTree)
+            && entry.steps.iter().any(|s| s.status == StepStatus::Running)
+        {
+            break;
+        }
+        render_feed_entry(
+            entry,
+            area.width,
+            show_step_logs,
+            spinner,
+            &mut app.feed_cache.lines,
+        );
+        app.feed_cache.rendered_entries += 1;
+    }
+
+    let mut tail_lines: Vec<Line<'static>> = Vec::new();
+    for entry in &app.feed[app.feed_cache.rendered_entries..] {
+        render_feed_entry(entry, area.width, show_step_logs, spinner, &mut tail_lines);
+    }
     // Breathing room above the bottom status bar
-    lines.push(Line::from(""));
+    tail_lines.push(Line::from(""));
 
-    let total_lines = lines.len() as u16;
-    let max_scroll = total_lines.saturating_sub(area.height);
-    let scroll_top = max_scroll.saturating_sub(app.scroll_from_bottom.min(max_scroll));
+    let cached_len = app.feed_cache.lines.len();
+    let total_lines = cached_len + tail_lines.len();
+    let viewport_h = area.height as usize;
+    let max_scroll = total_lines.saturating_sub(viewport_h);
+    let scroll_top = max_scroll.saturating_sub((app.scroll_from_bottom as usize).min(max_scroll));
+    let win_end = (scroll_top + viewport_h).min(total_lines);
 
-    let para = Paragraph::new(Text::from(lines)).scroll((scroll_top, 0));
+    // Only borrow visible lines for the current viewport (zero String cloning for cached lines).
+    let mut visible_lines: Vec<Line<'_>> = Vec::with_capacity(win_end.saturating_sub(scroll_top));
+    for i in scroll_top..win_end {
+        let src = if i < cached_len {
+            &app.feed_cache.lines[i]
+        } else {
+            &tail_lines[i - cached_len]
+        };
+        let spans = src
+            .spans
+            .iter()
+            .map(|s| Span::styled(s.content.as_ref(), s.style))
+            .collect();
+        visible_lines.push(Line {
+            spans,
+            style: src.style,
+            alignment: src.alignment,
+        });
+    }
+
+    let para = Paragraph::new(Text::from(visible_lines));
     f.render_widget(para, area);
 
     // Show "↓ PgDn" pill at bottom-right of feed when scrolled up
@@ -1277,7 +1334,7 @@ fn wrap_with_cursor(input: &str, cursor_byte: usize, max_width: usize) -> Wrappe
             current_w = 0;
             continue;
         }
-        let cw = ch.to_string().width();
+        let cw = ch.width().unwrap_or(0);
         if current_w + cw > max_width && !current.is_empty() {
             lines.push(current);
             current = String::new();
@@ -1309,9 +1366,17 @@ fn render_markdown_detail(detail: &str, total_width: u16, out: &mut Vec<Line<'st
     let mut code_lang = String::new();
     let mut first = true;
     let content_width = total_width.saturating_sub(7).max(20) as usize;
-    let raw_lines: Vec<String> = detail
+    let raw_lines: Vec<Cow<'_, str>> = detail
         .lines()
-        .map(|r| r.replace('\t', "    ").replace('\r', ""))
+        .map(|r| {
+            if r.contains('\t') {
+                Cow::Owned(r.replace('\t', "    ").replace('\r', ""))
+            } else if r.contains('\r') {
+                Cow::Owned(r.replace('\r', ""))
+            } else {
+                Cow::Borrowed(r)
+            }
+        })
         .collect();
 
     let mut idx = 0;
@@ -1428,11 +1493,11 @@ fn render_markdown_detail(detail: &str, total_width: u16, out: &mut Vec<Line<'st
             continue;
         }
 
-        let content_line =
+        let content_line: Cow<'_, str> =
             if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-                format!("• {rest}")
+                Cow::Owned(format!("• {rest}"))
             } else {
-                raw_line.clone()
+                Cow::Borrowed(raw_line.as_ref())
             };
 
         let spans = parse_inline_markdown(&content_line);
@@ -1538,30 +1603,24 @@ fn parse_table_cells(line: &str) -> Vec<String> {
     let mut cells = Vec::new();
     let mut cur = String::new();
     let mut in_code = false;
-    let chars: Vec<char> = t.chars().collect();
-    let mut i = 0;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\\' && i + 1 < chars.len() && chars[i + 1] == '|' {
+    let mut chars = t.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            chars.next();
             cur.push('|');
-            i += 2;
             continue;
         }
         if ch == '`' {
             in_code = !in_code;
             cur.push(ch);
-            i += 1;
             continue;
         }
         if ch == '|' && !in_code {
             cells.push(cur.trim().to_string());
             cur.clear();
-            i += 1;
             continue;
         }
         cur.push(ch);
-        i += 1;
     }
     cells.push(cur.trim().to_string());
     cells
@@ -1636,7 +1695,7 @@ fn render_markdown_table(
                 let mut clipped = String::new();
                 let mut cw = 0;
                 for ch in plain.chars() {
-                    let ch_w = ch.to_string().width();
+                    let ch_w = ch.width().unwrap_or(0);
                     if cw + ch_w + 1 > w {
                         clipped.push('…');
                         cw += 1;
@@ -1767,17 +1826,17 @@ fn parse_inline_markdown(text: &str) -> Vec<Span<'static>> {
 fn parse_inline_with_base(text: &str, base_style: Style) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut buf = String::new();
-    let chars: Vec<char> = text.chars().collect();
+    let bytes = text.as_bytes();
     let mut i = 0;
 
-    while i < chars.len() {
+    while i < bytes.len() {
         // Inline code: `...`
-        if chars[i] == '`' {
-            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '`') {
+        if bytes[i] == b'`' {
+            if let Some(end) = text[i + 1..].find('`') {
                 if !buf.is_empty() {
                     spans.push(Span::styled(std::mem::take(&mut buf), base_style));
                 }
-                let code: String = chars[i + 1..i + 1 + end].iter().collect();
+                let code = text[i + 1..i + 1 + end].to_string();
                 let code_style = base_style.fg(ACCENT_SOFT).bg(BG_HIGHLIGHT);
                 spans.push(Span::styled(code, code_style));
                 i += end + 2;
@@ -1786,40 +1845,37 @@ fn parse_inline_with_base(text: &str, base_style: Style) -> Vec<Span<'static>> {
         }
 
         // Bold: **...** (recursively parses inner `code` spans)
-        if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
-            if let Some(end) = chars[i + 2..]
-                .windows(2)
-                .position(|w| w[0] == '*' && w[1] == '*')
-            {
+        if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
+            if let Some(end) = text[i + 2..].find("**") {
                 if !buf.is_empty() {
                     spans.push(Span::styled(std::mem::take(&mut buf), base_style));
                 }
-                let inner: String = chars[i + 2..i + 2 + end].iter().collect();
                 let bold_style = base_style.add_modifier(Modifier::BOLD);
-                spans.extend(parse_inline_with_base(&inner, bold_style));
+                spans.extend(parse_inline_with_base(&text[i + 2..i + 2 + end], bold_style));
                 i += end + 4;
                 continue;
             }
         }
 
         // Italic: *...*
-        if chars[i] == '*' && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
-            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '*') {
-                if end > 0 {
+        if bytes[i] == b'*' {
+            let after = &text[i + 1..];
+            if after.chars().next().is_some_and(|c| !c.is_whitespace()) {
+                if let Some(end) = after.find('*').filter(|&e| e > 0) {
                     if !buf.is_empty() {
                         spans.push(Span::styled(std::mem::take(&mut buf), base_style));
                     }
-                    let inner: String = chars[i + 1..i + 1 + end].iter().collect();
                     let italic_style = base_style.add_modifier(Modifier::ITALIC);
-                    spans.extend(parse_inline_with_base(&inner, italic_style));
+                    spans.extend(parse_inline_with_base(&after[..end], italic_style));
                     i += end + 2;
                     continue;
                 }
             }
         }
 
-        buf.push(chars[i]);
-        i += 1;
+        let ch = text[i..].chars().next().unwrap();
+        buf.push(ch);
+        i += ch.len_utf8();
     }
 
     if !buf.is_empty() {

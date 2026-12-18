@@ -1167,22 +1167,25 @@ async fn call_llm(
 
             let mut content_acc = String::new();
             let mut tool_calls_acc: Vec<Value> = Vec::new();
-            let mut buf = String::new();
+            let mut buf: Vec<u8> = Vec::new();
 
             while let Some(bytes) = resp
                 .chunk()
                 .await
                 .map_err(|e| format!("Ollama stream error: {e}"))?
             {
-                buf.push_str(&String::from_utf8_lossy(&bytes));
+                buf.extend_from_slice(&bytes);
 
-                while let Some(nl) = buf.find('\n') {
-                    let line = buf[..nl].trim().to_string();
-                    buf.drain(..=nl);
+                let mut start = 0;
+                while let Some(nl) = buf[start..].iter().position(|&b| b == b'\n') {
+                    let raw_line = &buf[start..start + nl];
+                    start += nl + 1;
+                    let line = String::from_utf8_lossy(raw_line);
+                    let line = line.trim();
                     if line.is_empty() {
                         continue;
                     }
-                    if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                    if let Ok(val) = serde_json::from_str::<Value>(line) {
                         if let Some(msg) = val.get("message") {
                             if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
                                 if !c.is_empty() {
@@ -1212,6 +1215,9 @@ async fn call_llm(
                             }
                         }
                     }
+                }
+                if start > 0 {
+                    buf.drain(..start);
                 }
             }
 
@@ -1256,18 +1262,21 @@ async fn call_llm(
             let mut reasoning_acc = String::new();
             // (id, name, arguments) indexed by tool call index
             let mut tc_acc: Vec<(String, String, String)> = Vec::new();
-            let mut buf = String::new();
+            let mut buf: Vec<u8> = Vec::new();
 
             while let Some(bytes) = resp
                 .chunk()
                 .await
                 .map_err(|e| format!("Stream read error: {e}"))?
             {
-                buf.push_str(&String::from_utf8_lossy(&bytes));
+                buf.extend_from_slice(&bytes);
 
-                while let Some(nl) = buf.find('\n') {
-                    let line = buf[..nl].trim().to_string();
-                    buf.drain(..=nl);
+                let mut start = 0;
+                while let Some(nl) = buf[start..].iter().position(|&b| b == b'\n') {
+                    let raw_line = &buf[start..start + nl];
+                    start += nl + 1;
+                    let line = String::from_utf8_lossy(raw_line);
+                    let line = line.trim();
                     if line.is_empty() || !line.starts_with("data:") {
                         continue;
                     }
@@ -1333,6 +1342,9 @@ async fn call_llm(
                             }
                         }
                     }
+                }
+                if start > 0 {
+                    buf.drain(..start);
                 }
             }
 

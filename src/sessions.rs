@@ -47,7 +47,7 @@ pub fn save_session(session: &SessionData) {
         return;
     }
     let path = dir.join(format!("{}.json", session.id));
-    if let Ok(json) = serde_json::to_string_pretty(session) {
+    if let Ok(json) = serde_json::to_vec(session) {
         let _ = std::fs::write(path, json);
     }
 }

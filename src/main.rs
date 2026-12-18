@@ -102,6 +102,9 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
             }
             Some(upd) = event_rx.recv() => {
                 app.handle_update(upd);
+                while let Ok(more) = event_rx.try_recv() {
+                    app.handle_update(more);
+                }
                 needs_redraw = true;
             }
             Some(Ok(ev)) = term_events.next() => {
