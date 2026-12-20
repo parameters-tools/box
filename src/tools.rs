@@ -28,13 +28,31 @@ pub fn check_docker_daemon() -> bool {
         .unwrap_or(false)
 }
 
+/// Read-only tools that are safe in `Plan` mode and read-only subagents.
+pub const READ_ONLY_TOOLS: &[&str] = &[
+    "inspect_repo",
+    "read_file",
+    "docker_list",
+    "docker_disk_usage",
+    "docker_inspect",
+    "docker_compose_logs",
+    "check_host_port",
+    "docker_network_volume_list",
+];
+
 /// JSON schemas for BOX's focused deployment tools (Ollama / OpenAI tool-calling format).
 pub fn tool_definitions() -> Value {
-    tool_definitions_filtered(true)
+    tool_definitions_for(true, false)
 }
 
 /// Tool definitions with optional inclusion of `spawn_subagent` (excluded inside subagents to prevent recursion).
 pub fn tool_definitions_filtered(include_subagent: bool) -> Value {
+    tool_definitions_for(include_subagent, false)
+}
+
+/// Mode-aware tool definitions: filters to read-only tools when `read_only_only` is true,
+/// avoiding wasted schema tokens and blocked tool calls in `Plan` / read-only modes.
+pub fn tool_definitions_for(include_subagent: bool, read_only_only: bool) -> Value {
     let mut list = json!([
         {
             "type": "function",
@@ -497,6 +515,16 @@ pub fn tool_definitions_filtered(include_subagent: bool) -> Value {
                 }
             }
         }));
+    }
+
+    if read_only_only {
+        list.retain(|item| {
+            let name = item
+                .pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            READ_ONLY_TOOLS.contains(&name) || (include_subagent && name == "spawn_subagent")
+        });
     }
 
     Value::Array(list)
@@ -1012,6 +1040,67 @@ fn tool_write_dockerfile(
     }
 }
 
+fn compress_docker_build_output(tag: &str, ok: bool, combined: &str) -> (String, String) {
+    if ok {
+        let mut steps = 0usize;
+        let mut cached = 0usize;
+        for line in combined.lines() {
+            let t = line.trim();
+            if t.starts_with('#') && t.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
+                if t.contains("DONE ") || t.contains("CACHED") {
+                    steps += 1;
+                    if t.contains("CACHED") {
+                        cached += 1;
+                    }
+                }
+            } else if t.starts_with("Step ") && t.contains('/') {
+                steps += 1;
+            } else if t.contains("Using cache") {
+                cached += 1;
+            }
+        }
+        let body = if steps > 0 {
+            format!("Built {tag} successfully ({steps} steps, {cached} cached).")
+        } else {
+            format!("Built {tag} successfully.")
+        };
+        return (format!("Built image {tag}"), body);
+    }
+
+    // Failure: drop noisy BuildKit internal/transfer lines and focus on the error region.
+    let useful: Vec<&str> = combined
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty()
+                && !t.contains("[internal] load ")
+                && !t.contains("transferring context:")
+                && !t.contains("transferring dockerfile:")
+                && !t.ends_with("DONE 0.0s")
+                && !t.starts_with("#0 building with")
+        })
+        .collect();
+
+    let snippet = if let Some(err_idx) = useful.iter().position(|l| {
+        let low = l.to_lowercase();
+        low.contains("error:")
+            || low.contains("failed to solve")
+            || low.contains("returned a non-zero code")
+            || low.contains("exit code:")
+    }) {
+        let start = err_idx.saturating_sub(8);
+        let end = (err_idx + 22).min(useful.len());
+        useful[start..end].join("\n")
+    } else if useful.len() > 30 {
+        useful[useful.len() - 30..].join("\n")
+    } else {
+        useful.join("\n")
+    };
+
+    (format!("docker build failed for {tag}"), snippet)
+}
+
 async fn tool_docker_build(workspace: &Path, tag: &str) -> ToolOutput {
     let tag = match validate_docker_ref(tag, "image tag") {
         Ok(t) => t,
@@ -1040,26 +1129,14 @@ async fn tool_docker_build(workspace: &Path, tag: &str) -> ToolOutput {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let combined = format!("{stdout}\n{stderr}");
-            let lines: Vec<&str> = combined.lines().collect();
-            let tail = if lines.len() > 70 {
-                lines[lines.len() - 70..].join("\n")
+            let ok = output.status.success();
+            let (base_summary, body) = compress_docker_build_output(tag, ok, &combined);
+            let summary = if ok {
+                base_summary
             } else {
-                combined.trim().to_string()
+                format!("{base_summary} ({})", output.status)
             };
-
-            if output.status.success() {
-                ToolOutput {
-                    ok: true,
-                    summary: format!("Built image {tag}"),
-                    body: tail,
-                }
-            } else {
-                ToolOutput {
-                    ok: false,
-                    summary: format!("docker build failed for {tag} ({})", output.status),
-                    body: tail,
-                }
-            }
+            ToolOutput { ok, summary, body }
         }
         Err(e) => ToolOutput {
             ok: false,
@@ -2662,5 +2739,37 @@ mod tests {
         assert_eq!(parse_health_from_status("Up 10s (unhealthy)"), "unhealthy");
         assert_eq!(parse_health_from_status("Up 3s (health: starting)"), "starting");
         assert_eq!(parse_health_from_status("Exited (0) 5 minutes ago"), "-");
+    }
+
+    #[test]
+    fn mode_aware_tool_filtering_cuts_schema_count() {
+        let ro_master = tool_definitions_for(true, true);
+        let ro_master_arr = ro_master.as_array().unwrap();
+        assert_eq!(ro_master_arr.len(), 9);
+        assert!(ro_master_arr
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("spawn_subagent")));
+        assert!(!ro_master_arr
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("docker_build")));
+
+        let ro_sub = tool_definitions_for(false, true);
+        assert_eq!(ro_sub.as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn compresses_docker_build_success_and_failure() {
+        let ok_log = "#0 building with default\n#1 [internal] load build definition\n#2 [1/3] FROM alpine DONE 0.1s\n#3 [2/3] COPY . . CACHED\n#4 [3/3] RUN echo ok DONE 0.3s\n";
+        let (sum, body) = compress_docker_build_output("app:1", true, ok_log);
+        assert_eq!(sum, "Built image app:1");
+        assert!(body.contains("3 steps") && body.contains("1 cached"));
+        assert!(body.len() < ok_log.len());
+
+        let fail_log = "#0 building with default\n#1 [internal] load build definition\n#2 [internal] load metadata\n#3 [2/3] RUN badcmd\n#3 0.20 /bin/sh: badcmd: not found\nERROR: failed to solve: exit code: 127\n";
+        let (fsum, fbody) = compress_docker_build_output("app:1", false, fail_log);
+        assert!(fsum.contains("failed"));
+        assert!(!fbody.contains("[internal] load"));
+        assert!(fbody.contains("badcmd: not found"));
+        assert!(fbody.contains("ERROR: failed to solve"));
     }
 }

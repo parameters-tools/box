@@ -15,8 +15,7 @@ pub struct TokenUsage {
 use crate::app::PermissionMode;
 use crate::config::{SavedConfig, load_saved_config};
 use crate::tools::{
-    ContainerSummary, WatchSnapshot, execute_tool, resolve_safe_subdir, tool_definitions,
-    tool_definitions_filtered,
+    ContainerSummary, WatchSnapshot, execute_tool, resolve_safe_subdir, tool_definitions_for,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +226,63 @@ Multi-agent delegation (`spawn_subagent`):
 Response style:
 - Summarize concisely with exact file names, image tags, container names, ports, and verification results.";
 
+/// Prune oversized `tool` outputs older than the most recent `keep_recent_rounds`
+/// assistant tool-calling turns, leaving the stored conversation history intact.
+fn prune_stale_tool_outputs(
+    messages: &[Value],
+    keep_recent_rounds: usize,
+    max_old_chars: usize,
+) -> Vec<Value> {
+    let tool_rounds: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| {
+            let is_asst = m.get("role").and_then(|v| v.as_str()) == Some("assistant");
+            let has_calls = m
+                .get("tool_calls")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty());
+            if is_asst && has_calls {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if tool_rounds.len() <= keep_recent_rounds {
+        return messages.to_vec();
+    }
+
+    let cutoff = tool_rounds[tool_rounds.len() - keep_recent_rounds];
+    messages
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            if idx < cutoff && m.get("role").and_then(|v| v.as_str()) == Some("tool") {
+                if let Some(content) = m.get("content").and_then(|v| v.as_str()) {
+                    let char_count = content.chars().count();
+                    if char_count > max_old_chars {
+                        let line_count = content.lines().count();
+                        let first_line = content
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("")
+                            .trim();
+                        let preview: String = first_line.chars().take(120).collect();
+                        let mut pruned = m.clone();
+                        pruned["content"] = json!(format!(
+                            "[pruned older tool output: {line_count} lines / {char_count} chars — {preview}]"
+                        ));
+                        return pruned;
+                    }
+                }
+            }
+            m.clone()
+        })
+        .collect()
+}
+
 fn build_system_prompt(workspace: &std::path::Path, permission_mode: PermissionMode) -> String {
     let mode_desc = match permission_mode {
         PermissionMode::Auto => {
@@ -299,7 +355,7 @@ pub async fn run_agent_task(
     };
     messages.push(json!({ "role": "user", "content": user_goal }));
 
-    let tools = tool_definitions();
+    let tools = tool_definitions_for(true, permission_mode == PermissionMode::Plan);
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()
@@ -322,8 +378,9 @@ pub async fn run_agent_task(
         };
         let _ = tx.send(AgentUpdate::Status(status_msg, progress));
 
+        let req_messages = prune_stale_tool_outputs(&messages, 2, 600);
         let llm_res = tokio::select! {
-            res = call_llm(&client, &config, &messages, &tools, &tx) => res,
+            res = call_llm(&client, &config, &req_messages, &tools, &tx) => res,
             _ = &mut cancel_rx => {
                 let _ = tx.send(AgentUpdate::Cancelled);
                 let _ = tx.send(AgentUpdate::Finished);
@@ -761,11 +818,15 @@ pub async fn run_subagent_task(
         json!({ "role": "system", "content": sys }),
         json!({ "role": "user", "content": task }),
     ];
-    let tools = tool_definitions_filtered(false);
+    let tools = tool_definitions_for(
+        false,
+        mode == PermissionMode::Plan || mode == PermissionMode::Ask,
+    );
     let (quiet_tx, _quiet_rx) = mpsc::unbounded_channel();
 
     for _ in 0..12 {
-        let assistant_msg = call_llm(client, config, &messages, &tools, &quiet_tx).await?;
+        let req_messages = prune_stale_tool_outputs(&messages, 2, 600);
+        let assistant_msg = call_llm(client, config, &req_messages, &tools, &quiet_tx).await?;
         let tool_calls = assistant_msg
             .get("tool_calls")
             .and_then(|tc| tc.as_array())
@@ -1472,5 +1533,25 @@ mod tests {
         let auto = build_subagent_system_prompt("db", Path::new("/srv/db"), PermissionMode::Auto);
         assert!(auto.contains("Mode: `Auto`"));
         assert!(auto.contains("docker_remove"));
+    }
+
+    #[test]
+    fn prunes_only_older_large_tool_outputs() {
+        let big = "line1 header\n".to_string() + &"x".repeat(900);
+        let msgs = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "assistant", "tool_calls": [{ "id": "1" }] }),
+            json!({ "role": "tool", "content": big.clone() }),
+            json!({ "role": "assistant", "tool_calls": [{ "id": "2" }] }),
+            json!({ "role": "tool", "content": big.clone() }),
+            json!({ "role": "assistant", "tool_calls": [{ "id": "3" }] }),
+            json!({ "role": "tool", "content": big.clone() }),
+        ];
+        let pruned = prune_stale_tool_outputs(&msgs, 2, 600);
+        let old = pruned[2]["content"].as_str().unwrap();
+        assert!(old.starts_with("[pruned older tool output:"));
+        assert!(old.contains("line1 header"));
+        assert_eq!(pruned[4]["content"].as_str().unwrap(), big);
+        assert_eq!(pruned[6]["content"].as_str().unwrap(), big);
     }
 }
