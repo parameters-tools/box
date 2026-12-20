@@ -41,11 +41,13 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
 ];
 
 /// JSON schemas for BOX's focused deployment tools (Ollama / OpenAI tool-calling format).
+#[cfg(test)]
 pub fn tool_definitions() -> Value {
     tool_definitions_for(true, false)
 }
 
 /// Tool definitions with optional inclusion of `spawn_subagent` (excluded inside subagents to prevent recursion).
+#[cfg(test)]
 pub fn tool_definitions_filtered(include_subagent: bool) -> Value {
     tool_definitions_for(include_subagent, false)
 }
