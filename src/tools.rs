@@ -519,6 +519,17 @@ pub fn tool_definitions_for(include_subagent: bool, read_only_only: bool) -> Val
         }));
     }
 
+    // Subagents cannot spawn nested subagents or attach to the UI's live watch bar.
+    if !include_subagent {
+        list.retain(|item| {
+            let name = item
+                .pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            name != "docker_watch"
+        });
+    }
+
     if read_only_only {
         list.retain(|item| {
             let name = item
@@ -2680,7 +2691,11 @@ mod tests {
         assert!(props.get("phase").is_some());
         assert!(props.get("approved_plan").is_some());
         let sub = tool_definitions_filtered(false);
-        assert_eq!(sub.as_array().unwrap().len(), 21);
+        let sub_arr = sub.as_array().unwrap();
+        assert_eq!(sub_arr.len(), 20);
+        assert!(!sub_arr
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("docker_watch")));
     }
 
     #[test]
