@@ -81,6 +81,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
 
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(80));
+    let mut last_docker_check = std::time::Instant::now();
     let mut needs_redraw = true;
 
     loop {
@@ -110,6 +111,14 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
                     if due {
                         app.refresh_containers_modal();
                     }
+                }
+                if last_docker_check.elapsed() >= Duration::from_secs(10) {
+                    last_docker_check = std::time::Instant::now();
+                    let tx = app.event_tx.clone();
+                    tokio::spawn(async move {
+                        let ok = crate::tools::check_docker_daemon_async().await;
+                        let _ = tx.send(crate::agent::AgentUpdate::DockerStatus(ok));
+                    });
                 }
                 if app.is_busy || app.watch_state.is_some() {
                     app.spinner_tick = app.spinner_tick.wrapping_add(1);

@@ -1357,6 +1357,16 @@ impl App {
             AgentUpdate::Toast { message, is_error } => {
                 self.show_toast(message, is_error);
             }
+            AgentUpdate::DockerStatus(ok) => {
+                if self.docker_ok != ok {
+                    self.docker_ok = ok;
+                    if ok {
+                        self.show_toast("Docker daemon connected", false);
+                    } else {
+                        self.show_toast("Docker daemon offline / stalled", true);
+                    }
+                }
+            }
             AgentUpdate::AssistantReply(text) => {
                 if self.is_streaming_reply {
                     if let Some(last) = self.feed.last_mut() {

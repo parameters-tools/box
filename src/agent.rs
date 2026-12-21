@@ -15,7 +15,8 @@ pub struct TokenUsage {
 use crate::app::PermissionMode;
 use crate::config::{SavedConfig, load_saved_config};
 use crate::tools::{
-    ContainerSummary, WatchSnapshot, execute_tool, resolve_safe_subdir, tool_definitions_for,
+    ContainerSummary, WatchSnapshot, check_docker_daemon_async, execute_tool,
+    is_docker_daemon_error, resolve_safe_subdir, tool_definitions_for,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +186,7 @@ pub enum AgentUpdate {
         message: String,
         is_error: bool,
     },
+    DockerStatus(bool),
     AssistantReply(String),
     HistoryUpdated(Vec<Value>),
     Compacted {
@@ -300,7 +302,11 @@ fn prune_stale_tool_outputs(
         .collect()
 }
 
-fn build_system_prompt(workspace: &std::path::Path, permission_mode: PermissionMode) -> String {
+fn build_system_prompt(
+    workspace: &std::path::Path,
+    permission_mode: PermissionMode,
+    docker_ok: bool,
+) -> String {
     let mode_desc = match permission_mode {
         PermissionMode::Auto => {
             "Auto (read-only, write, build, run, exec, and test run automatically; destructive actions require user confirmation)"
@@ -312,8 +318,13 @@ fn build_system_prompt(workspace: &std::path::Path, permission_mode: PermissionM
             "Plan / Read-Only (ALL mutating and execution tools are blocked — use only read-only tools)"
         }
     };
+    let docker_desc = if docker_ok {
+        "LIVE (daemon reachable and responsive)"
+    } else {
+        "OFFLINE / STALLED (daemon unreachable — do NOT call docker_* tools; inform the user to start/check Docker, or work strictly on local workspace files)"
+    };
     format!(
-        "{SYSTEM_PROMPT}\n\nRuntime context:\n- Active workspace: {}\n- Permission mode: {mode_desc}",
+        "{SYSTEM_PROMPT}\n\nRuntime context:\n- Active workspace: {}\n- Permission mode: {mode_desc}\n- Docker daemon: {docker_desc}",
         workspace.display()
     )
 }
@@ -375,7 +386,11 @@ pub async fn run_agent_task(
     tx: mpsc::UnboundedSender<AgentUpdate>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
-    let sys_prompt = build_system_prompt(&workspace, permission_mode);
+    // Fresh pre-flight liveness check (2s timeout) so the agent never operates on a stalled/dead daemon.
+    let mut docker_live = check_docker_daemon_async().await;
+    let _ = tx.send(AgentUpdate::DockerStatus(docker_live));
+
+    let sys_prompt = build_system_prompt(&workspace, permission_mode, docker_live);
     let mut messages = if prior_messages.is_empty() {
         vec![json!({ "role": "system", "content": sys_prompt })]
     } else {
@@ -582,6 +597,7 @@ pub async fn run_agent_task(
                         &role,
                         &sub_task,
                         sub_mode,
+                        docker_live,
                     )
                     .await
                     {
@@ -771,6 +787,31 @@ pub async fn run_agent_task(
                 }
             }
 
+            if !docker_live && name.starts_with("docker_") {
+                let msg = format!(
+                    "Docker daemon is offline or unresponsive — cannot run `{name}`. \
+                     Start or restart Docker and retry, or work only on local workspace files."
+                );
+                let _ = tx.send(AgentUpdate::ToolDone {
+                    name: name.clone(),
+                    ok: false,
+                    summary: "Docker daemon offline/stalled".to_string(),
+                    detail: None,
+                });
+                let mut tool_msg = json!({
+                    "role": "tool",
+                    "content": msg,
+                });
+                if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
+                    tool_msg["tool_call_id"] = json!(id);
+                }
+                if config.provider == LlmProvider::Ollama {
+                    tool_msg["name"] = json!(name);
+                }
+                indexed_results.push((idx, tool_msg));
+                continue;
+            }
+
             let _ = tx.send(AgentUpdate::ToolStart {
                 name: name.clone(),
                 detail,
@@ -788,6 +829,12 @@ pub async fn run_agent_task(
                     return;
                 }
             };
+
+            if name.starts_with("docker_") && !tool_out.ok && is_docker_daemon_error(&tool_out.body)
+            {
+                docker_live = false;
+                let _ = tx.send(AgentUpdate::DockerStatus(false));
+            }
 
             let _ = tx.send(AgentUpdate::ToolDone {
                 name: name.clone(),
@@ -835,6 +882,7 @@ pub async fn run_subagent_task(
     role: &str,
     task: &str,
     mode: PermissionMode,
+    docker_live: bool,
 ) -> Result<String, String> {
     let sys = build_subagent_system_prompt(role, &workspace, mode);
 
@@ -901,6 +949,11 @@ pub async fn run_subagent_task(
 
             let out_body = if name == "docker_watch" {
                 "Blocked `docker_watch` inside subagent — return the container name to the master agent so it can start the live watch bar.".to_string()
+            } else if !docker_live && name.starts_with("docker_") {
+                format!(
+                    "Docker daemon is offline or unresponsive — cannot run `{name}`. \
+                     Report this blocker to the Master Agent."
+                )
             } else if mode == PermissionMode::Plan && is_mutating {
                 format!("Blocked `{name}` in read-only subagent.")
             } else if mode == PermissionMode::Ask && is_mutating {
@@ -984,8 +1037,11 @@ pub async fn run_watch_subagent_and_report(
          3) Recommended Fix for the Master Agent."
     );
 
+    let docker_live = check_docker_daemon_async().await;
+    let _ = tx.send(AgentUpdate::DockerStatus(docker_live));
+
     let sub_res = tokio::select! {
-        r = run_subagent_task(&client, &config, workspace.clone(), "watcher", &watch_task, PermissionMode::Plan) => r,
+        r = run_subagent_task(&client, &config, workspace.clone(), "watcher", &watch_task, PermissionMode::Plan, docker_live) => r,
         _ = &mut cancel_rx => {
             let _ = tx.send(AgentUpdate::Cancelled);
             let _ = tx.send(AgentUpdate::Finished);
@@ -1541,9 +1597,10 @@ mod tests {
 
     #[test]
     fn master_prompt_injects_runtime_context_and_read_only_tools() {
-        let p = build_system_prompt(Path::new("/srv/demo-api"), PermissionMode::Plan);
+        let p = build_system_prompt(Path::new("/srv/demo-api"), PermissionMode::Plan, true);
         assert!(p.contains("/srv/demo-api"));
         assert!(p.contains("Plan / Read-Only"));
+        assert!(p.contains("LIVE"));
         assert!(p.contains("check_host_port"));
         assert!(p.contains("docker_compose_logs"));
         assert!(p.contains("docker_network_volume_list"));
@@ -1555,6 +1612,9 @@ mod tests {
         assert!(p.contains("10 steps"));
         assert!(p.contains("docker_watch"));
         assert!(!p.contains("You have 22 focused tools:"));
+
+        let offline = build_system_prompt(Path::new("/srv/demo-api"), PermissionMode::Auto, false);
+        assert!(offline.contains("OFFLINE / STALLED"));
     }
 
     #[test]

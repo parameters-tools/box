@@ -17,15 +17,55 @@ fn http_client() -> Option<&'static reqwest::Client> {
         .as_ref()
 }
 
-/// Check if Docker daemon is reachable.
+/// Check if Docker daemon is reachable (sync, bounded to 2s so a stalled daemon cannot freeze startup).
 pub fn check_docker_daemon() -> bool {
-    std::process::Command::new("docker")
+    let mut child = match std::process::Command::new("docker")
         .arg("info")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Async non-blocking Docker daemon liveness probe with a 2s timeout (catches offline and stalled daemons).
+pub async fn check_docker_daemon_async() -> bool {
+    let fut = Command::new("docker")
+        .arg("info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    match tokio::time::timeout(Duration::from_secs(2), fut).await {
+        Ok(Ok(status)) => status.success(),
+        _ => false,
+    }
+}
+
+/// Detect whether tool stderr/body indicates the Docker daemon is offline or unreachable.
+pub fn is_docker_daemon_error(text: &str) -> bool {
+    let low = text.to_lowercase();
+    low.contains("cannot connect to the docker daemon")
+        || low.contains("is the docker daemon running")
+        || low.contains("docker daemon is not running")
+        || low.contains("error during connect")
+        || low.contains("permission denied while trying to connect to the docker daemon")
 }
 
 /// Read-only tools that are safe in `Plan` mode and read-only subagents.
@@ -2844,5 +2884,16 @@ mod tests {
         assert!(truncated);
         assert_eq!(content.len(), 128);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn detects_docker_daemon_errors() {
+        assert!(is_docker_daemon_error(
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"
+        ));
+        assert!(is_docker_daemon_error(
+            "permission denied while trying to connect to the Docker daemon socket"
+        ));
+        assert!(!is_docker_daemon_error("No such container: web"));
     }
 }
