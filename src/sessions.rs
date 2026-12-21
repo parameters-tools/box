@@ -38,8 +38,19 @@ pub fn new_session_id() -> String {
     format!("box-{secs}-{nanos:03}")
 }
 
+pub fn validate_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn save_session(session: &SessionData) {
     if session.messages.is_empty() && session.feed.len() <= 1 {
+        return;
+    }
+    if !validate_session_id(&session.id) {
         return;
     }
     let dir = sessions_dir();
@@ -56,7 +67,7 @@ pub fn save_session(session: &SessionData) {
         #[cfg(unix)]
         {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             if let Ok(mut file) = std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -65,6 +76,7 @@ pub fn save_session(session: &SessionData) {
                 .open(&path)
             {
                 let _ = file.write_all(&json);
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
             }
         }
         #[cfg(not(unix))]
@@ -103,5 +115,15 @@ mod tests {
     fn generates_unique_session_ids() {
         let id1 = new_session_id();
         assert!(id1.starts_with("box-"));
+        assert!(validate_session_id(&id1));
+    }
+
+    #[test]
+    fn rejects_path_traversal_session_ids() {
+        assert!(!validate_session_id(""));
+        assert!(!validate_session_id("../../evil"));
+        assert!(!validate_session_id("foo/bar"));
+        assert!(!validate_session_id("a b"));
+        assert!(validate_session_id("box-123_abc"));
     }
 }

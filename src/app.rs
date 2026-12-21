@@ -1577,6 +1577,26 @@ async fn run_self_update() -> Result<String, String> {
         );
     }
 
+    let sums_text = std::fs::read_to_string(&sums)
+        .map_err(|e| format!("Failed to read SHA256SUMS: {e}"))?;
+    let has_tarball_entry = sums_text.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(file)) = (parts.next(), parts.next()) else {
+            return false;
+        };
+        let file = file.trim_start_matches('*');
+        hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && file == "box-linux-x86_64.tar.gz"
+    });
+    if !has_tarball_entry {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(
+            "SHA256SUMS does not contain a valid checksum entry for box-linux-x86_64.tar.gz"
+                .to_string(),
+        );
+    }
+
     let verify = tokio::process::Command::new("sha256sum")
         .args(["-c", "SHA256SUMS"])
         .current_dir(&tmp_dir)

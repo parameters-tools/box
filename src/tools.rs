@@ -834,6 +834,18 @@ fn validate_env_entry(entry: &str) -> Result<&str, String> {
     Ok(e)
 }
 
+fn read_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<(String, bool)> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    let truncated = (buf.len() as u64) > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes as usize);
+    }
+    Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
+}
+
 fn tool_inspect_repo(workspace: &Path) -> ToolOutput {
     let mut entries = Vec::new();
     let ignore = [
@@ -882,11 +894,18 @@ fn tool_inspect_repo(workspace: &Path) -> ToolOutput {
     ];
     let mut manifest_sections = Vec::new();
     for m in manifests {
-        let path = workspace.join(m);
+        let Ok(path) = resolve_safe_path(workspace, m) else {
+            continue;
+        };
         if path.is_file() {
-            if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok((content, was_cut)) = read_file_bounded(&path, 16 * 1024) {
                 let snippet: String = content.chars().take(2500).collect();
-                manifest_sections.push(format!("=== {m} ===\n{snippet}"));
+                let suffix = if was_cut || content.chars().count() > 2500 {
+                    "\n... [truncated]"
+                } else {
+                    ""
+                };
+                manifest_sections.push(format!("=== {m} ===\n{snippet}{suffix}"));
             }
         }
     }
@@ -922,9 +941,9 @@ fn tool_read_file(workspace: &Path, rel: &str) -> ToolOutput {
         }
     };
 
-    match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            let truncated = content.chars().count() > 8000;
+    match read_file_bounded(&path, 64 * 1024) {
+        Ok((content, bytes_truncated)) => {
+            let truncated = bytes_truncated || content.chars().count() > 8000;
             let snippet: String = content.chars().take(8000).collect();
             let body = if truncated {
                 format!("{snippet}\n... [truncated]")
@@ -933,7 +952,11 @@ fn tool_read_file(workspace: &Path, rel: &str) -> ToolOutput {
             };
             ToolOutput {
                 ok: true,
-                summary: format!("Read {rel} ({} bytes)", content.len()),
+                summary: format!(
+                    "Read {rel} ({} bytes{})",
+                    content.len(),
+                    if bytes_truncated { ", capped" } else { "" }
+                ),
                 body,
             }
         }
@@ -1288,10 +1311,15 @@ async fn tool_docker_test(
             let mapping = String::from_utf8_lossy(&po.stdout);
             if let Some(host_port) = mapping.lines().next().and_then(|l| l.rsplit(':').next()) {
                 let path = health_path.unwrap_or("/");
-                let normalized = if path.starts_with('/') {
-                    path.to_string()
+                let safe_path = if path.chars().any(|c| c.is_whitespace() || c.is_control() || c == '@') {
+                    "/"
                 } else {
-                    format!("/{path}")
+                    path
+                };
+                let normalized = if safe_path.starts_with('/') {
+                    safe_path.to_string()
+                } else {
+                    format!("/{safe_path}")
                 };
                 let url = format!("http://127.0.0.1:{}{normalized}", host_port.trim());
                 if let Some(c) = http_client() {
@@ -2788,5 +2816,33 @@ mod tests {
         assert!(!fbody.contains("[internal] load"));
         assert!(fbody.contains("badcmd: not found"));
         assert!(fbody.contains("ERROR: failed to solve"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_repo_blocks_symlinked_manifest_outside_workspace() {
+        let base = std::env::temp_dir().join(format!("box-inspect-sec-{}", std::process::id()));
+        let ws = base.join("ws");
+        let outside = base.join("secret.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&outside, "TOP_SECRET_TOKEN_XYZ").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("Dockerfile")).unwrap();
+
+        let out = tool_inspect_repo(&ws);
+        assert!(!out.body.contains("TOP_SECRET_TOKEN_XYZ"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_file_bounded_caps_large_files() {
+        let path = std::env::temp_dir().join(format!("box-bounded-test-{}.txt", std::process::id()));
+        let data = "a".repeat(2048);
+        std::fs::write(&path, &data).unwrap();
+        let (content, truncated) = read_file_bounded(&path, 128).unwrap();
+        assert!(truncated);
+        assert_eq!(content.len(), 128);
+        let _ = std::fs::remove_file(&path);
     }
 }
