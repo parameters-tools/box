@@ -82,6 +82,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     let mut last_docker_check = std::time::Instant::now();
+    let docker_check_inflight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut needs_redraw = true;
 
     loop {
@@ -112,11 +113,22 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
                         app.refresh_containers_modal();
                     }
                 }
-                if last_docker_check.elapsed() >= Duration::from_secs(10) {
+                if last_docker_check.elapsed() >= Duration::from_secs(10)
+                    && docker_check_inflight
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        )
+                        .is_ok()
+                {
                     last_docker_check = std::time::Instant::now();
                     let tx = app.event_tx.clone();
+                    let flag = docker_check_inflight.clone();
                     tokio::spawn(async move {
                         let ok = crate::tools::check_docker_daemon_async().await;
+                        flag.store(false, std::sync::atomic::Ordering::SeqCst);
                         let _ = tx.send(crate::agent::AgentUpdate::DockerStatus(ok));
                     });
                 }
@@ -126,11 +138,13 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
                 }
             }
             Some(upd) = event_rx.recv() => {
-                app.handle_update(upd);
+                let mut changed = app.handle_update(upd);
                 while let Ok(more) = event_rx.try_recv() {
-                    app.handle_update(more);
+                    changed |= app.handle_update(more);
                 }
-                needs_redraw = true;
+                if changed {
+                    needs_redraw = true;
+                }
             }
             Some(Ok(ev)) = term_events.next() => {
                 match ev {

@@ -1133,7 +1133,7 @@ impl App {
         });
     }
 
-    pub fn handle_update(&mut self, upd: AgentUpdate) {
+    pub fn handle_update(&mut self, upd: AgentUpdate) -> bool {
         match upd {
             AgentUpdate::Status(label, pct) => {
                 self.status_label = label;
@@ -1365,7 +1365,9 @@ impl App {
                     } else {
                         self.show_toast("Docker daemon offline / stalled", true);
                     }
+                    return true;
                 }
+                return false;
             }
             AgentUpdate::AssistantReply(text) => {
                 if self.is_streaming_reply {
@@ -1398,6 +1400,7 @@ impl App {
                 self.progress = 0.0;
             }
         }
+        true
     }
 }
 

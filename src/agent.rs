@@ -1,8 +1,9 @@
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -245,13 +246,27 @@ fn resolve_subagent_mode(
     }
 }
 
+fn llm_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 /// Prune oversized `tool` outputs older than the most recent `keep_recent_rounds`
 /// assistant tool-calling turns, leaving the stored conversation history intact.
-fn prune_stale_tool_outputs(
-    messages: &[Value],
+/// Borrows `messages` directly with zero cloning when no pruning is needed.
+fn prune_stale_tool_outputs<'a>(
+    messages: &'a [Value],
     keep_recent_rounds: usize,
     max_old_chars: usize,
-) -> Vec<Value> {
+) -> Cow<'a, [Value]> {
     let tool_rounds: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -270,36 +285,48 @@ fn prune_stale_tool_outputs(
         .collect();
 
     if tool_rounds.len() <= keep_recent_rounds {
-        return messages.to_vec();
+        return Cow::Borrowed(messages);
     }
 
     let cutoff = tool_rounds[tool_rounds.len() - keep_recent_rounds];
-    messages
-        .iter()
-        .enumerate()
-        .map(|(idx, m)| {
-            if idx < cutoff && m.get("role").and_then(|v| v.as_str()) == Some("tool") {
-                if let Some(content) = m.get("content").and_then(|v| v.as_str()) {
-                    let char_count = content.chars().count();
-                    if char_count > max_old_chars {
-                        let line_count = content.lines().count();
-                        let first_line = content
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or("")
-                            .trim();
-                        let preview: String = first_line.chars().take(120).collect();
-                        let mut pruned = m.clone();
-                        pruned["content"] = json!(format!(
-                            "[pruned older tool output: {line_count} lines / {char_count} chars — {preview}]"
-                        ));
-                        return pruned;
+    let has_prunable = messages[..cutoff].iter().any(|m| {
+        m.get("role").and_then(|v| v.as_str()) == Some("tool")
+            && m.get("content")
+                .and_then(|v| v.as_str())
+                .is_some_and(|c| c.chars().count() > max_old_chars)
+    });
+    if !has_prunable {
+        return Cow::Borrowed(messages);
+    }
+
+    Cow::Owned(
+        messages
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                if idx < cutoff && m.get("role").and_then(|v| v.as_str()) == Some("tool") {
+                    if let Some(content) = m.get("content").and_then(|v| v.as_str()) {
+                        let char_count = content.chars().count();
+                        if char_count > max_old_chars {
+                            let line_count = content.lines().count();
+                            let first_line = content
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or("")
+                                .trim();
+                            let preview: String = first_line.chars().take(120).collect();
+                            let mut pruned = m.clone();
+                            pruned["content"] = json!(format!(
+                                "[pruned older tool output: {line_count} lines / {char_count} chars — {preview}]"
+                            ));
+                            return pruned;
+                        }
                     }
                 }
-            }
-            m.clone()
-        })
-        .collect()
+                m.clone()
+            })
+            .collect(),
+    )
 }
 
 fn build_system_prompt(
@@ -403,10 +430,7 @@ pub async fn run_agent_task(
     messages.push(json!({ "role": "user", "content": user_goal }));
 
     let tools = tool_definitions_for(true, permission_mode == PermissionMode::Plan);
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-    {
+    let client = match llm_http_client() {
         Ok(c) => c,
         Err(e) => {
             let _ = tx.send(AgentUpdate::Error(format!("HTTP client error: {e}")));
@@ -1010,10 +1034,7 @@ pub async fn run_watch_subagent_and_report(
         0.3,
     ));
 
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(90))
-        .build()
-    {
+    let client = match llm_http_client() {
         Ok(c) => c,
         Err(e) => {
             let _ = tx.send(AgentUpdate::ToolDone {
@@ -1168,10 +1189,7 @@ pub async fn run_compact_task(
         json!({ "role": "user", "content": compact_prompt }),
     ];
 
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-    {
+    let client = match llm_http_client() {
         Ok(c) => c,
         Err(e) => {
             let _ = tx.send(AgentUpdate::Error(format!("HTTP client error: {e}")));

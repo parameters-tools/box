@@ -79,12 +79,11 @@ pub fn render(f: &mut Frame, app: &mut App) {
     render_status_bar(f, chunks[3], app);
     render_input_bar(f, chunks[4], app);
 
-    let ac_matches = matching_commands(&app.input);
-    let at_matches = app.matching_at_files();
     if !has_modal(app) {
+        let ac_matches = matching_commands(&app.input);
         if !ac_matches.is_empty() {
             render_autocomplete(f, chunks[4], &ac_matches, app.autocomplete_idx);
-        } else if let Some((_, files)) = at_matches {
+        } else if let Some((_, files)) = app.matching_at_files() {
             render_at_autocomplete(f, chunks[4], &files, app.autocomplete_idx);
         }
     }
@@ -709,29 +708,45 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn shimmer_spans(text: &str, tick: usize) -> Vec<Span<'static>> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
+    let char_count = text.chars().count();
+    if char_count == 0 {
         return Vec::new();
     }
-    let sweep = tick % (chars.len() + 6);
-    chars
-        .into_iter()
-        .enumerate()
-        .map(|(i, ch)| {
-            let dist = i.abs_diff(sweep);
-            let color = if dist == 0 {
-                Color::Rgb(255, 245, 210)
-            } else if dist == 1 {
-                Color::Rgb(251, 191, 36)
-            } else {
-                TEXT_PRIMARY
-            };
-            Span::styled(
-                ch.to_string(),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            )
-        })
-        .collect()
+    let sweep = tick % (char_count + 6);
+    let mut spans = Vec::with_capacity(5);
+    let mut run_start = 0usize;
+    let mut run_color: Option<Color> = None;
+
+    for (char_idx, (byte_idx, ch)) in text.char_indices().enumerate() {
+        let dist = char_idx.abs_diff(sweep);
+        let color = if dist == 0 {
+            Color::Rgb(255, 245, 210)
+        } else if dist == 1 {
+            Color::Rgb(251, 191, 36)
+        } else {
+            TEXT_PRIMARY
+        };
+        if run_color == Some(color) {
+            continue;
+        }
+        if let Some(prev_color) = run_color {
+            spans.push(Span::styled(
+                text[run_start..byte_idx].to_string(),
+                Style::default().fg(prev_color).add_modifier(Modifier::BOLD),
+            ));
+        }
+        run_start = byte_idx;
+        run_color = Some(color);
+        let _ = ch;
+    }
+
+    if let Some(last_color) = run_color {
+        spans.push(Span::styled(
+            text[run_start..].to_string(),
+            Style::default().fg(last_color).add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans
 }
 
 fn render_input_bar(f: &mut Frame, area: Rect, app: &App) {
