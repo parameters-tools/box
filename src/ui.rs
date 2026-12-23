@@ -2478,7 +2478,7 @@ fn render_markdown_table(
     }
 
     // Clamp total table width if terminal is narrow by shrinking the widest columns first.
-    let overhead = col_count * 3 + 1;
+    let overhead = col_count * 4 + 1;
     let avail = max_width.saturating_sub(overhead);
     let mut total_w: usize = col_widths.iter().sum();
     while total_w > avail {
@@ -2493,7 +2493,7 @@ fn render_markdown_table(
     }
 
     let make_border = |left: &str, mid: &str, right: &str| -> String {
-        let segs: Vec<String> = col_widths.iter().map(|&w| "─".repeat(w + 2)).collect();
+        let segs: Vec<String> = col_widths.iter().map(|&w| "─".repeat(w + 3)).collect();
         format!("{left}{}{right}", segs.join(mid))
     };
 
@@ -2522,7 +2522,7 @@ fn render_markdown_table(
             spans.push(Span::raw(" "));
             if vis_w <= w {
                 spans.extend(cell_spans);
-                spans.push(Span::raw(" ".repeat(w - vis_w + 1)));
+                spans.push(Span::raw(" ".repeat(w - vis_w + 2)));
             } else {
                 // Truncate gracefully to fit column width
                 let plain: String = cell_spans.iter().map(|s| s.content.as_ref()).collect();
@@ -2539,7 +2539,7 @@ fn render_markdown_table(
                     cw += ch_w;
                 }
                 spans.push(Span::styled(clipped, base));
-                spans.push(Span::raw(" ".repeat(w.saturating_sub(cw) + 1)));
+                spans.push(Span::raw(" ".repeat(w.saturating_sub(cw) + 2)));
             }
             spans.push(Span::styled("│", Style::default().fg(BORDER_DIM)));
         }
