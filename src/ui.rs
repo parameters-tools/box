@@ -1620,6 +1620,10 @@ fn count_wrapped_lines(input: &str, max_width: usize) -> usize {
 }
 
 fn render_markdown_detail(detail: &str, total_width: u16, out: &mut Vec<Line<'static>>) {
+    let detail = detail.trim_start_matches(['\r', '\n']);
+    if detail.is_empty() {
+        return;
+    }
     let mut in_code_block = false;
     let mut code_lang = String::new();
     let mut first = true;
@@ -1676,9 +1680,15 @@ fn render_markdown_detail(detail: &str, total_width: u16, out: &mut Vec<Line<'st
         }
 
         if in_code_block {
-            let mut code_spans = vec![Span::styled("│ ", Style::default().fg(ACCENT))];
-            code_spans.extend(highlight_code_line(raw_line, &code_lang));
-            push_wrapped_spans(prefix, "      ", code_spans, content_width, out);
+            let code_spans = highlight_code_line(raw_line, &code_lang);
+            push_wrapped_spans_with_bar(
+                prefix,
+                "      ",
+                Some(("│ ", Style::default().fg(ACCENT))),
+                code_spans,
+                content_width.saturating_sub(2).max(12),
+                out,
+            );
             idx += 1;
             continue;
         }
@@ -1702,12 +1712,18 @@ fn render_markdown_detail(detail: &str, total_width: u16, out: &mut Vec<Line<'st
                 None
             }
         }) {
-            let mut q_spans = vec![Span::styled("▎ ", Style::default().fg(ACCENT))];
-            q_spans.extend(parse_inline_with_base(
+            let q_spans = parse_inline_with_base(
                 quote,
                 Style::default().fg(TEXT_MUTED).add_modifier(Modifier::ITALIC),
-            ));
-            push_wrapped_spans(prefix, "      ", q_spans, content_width, out);
+            );
+            push_wrapped_spans_with_bar(
+                prefix,
+                "      ",
+                Some(("▎ ", Style::default().fg(ACCENT))),
+                q_spans,
+                content_width.saturating_sub(2).max(12),
+                out,
+            );
             idx += 1;
             continue;
         }
@@ -1717,12 +1733,16 @@ fn render_markdown_detail(detail: &str, total_width: u16, out: &mut Vec<Line<'st
             && idx + 1 < raw_lines.len()
             && is_table_separator(raw_lines[idx + 1].trim())
         {
+            let header_piped = trimmed.starts_with('|');
             let mut table_rows = Vec::new();
             table_rows.push(parse_table_cells(trimmed));
             idx += 2; // skip header + separator
             while idx < raw_lines.len() {
                 let row_trimmed = raw_lines[idx].trim();
-                if row_trimmed.is_empty() || !row_trimmed.contains('|') {
+                if row_trimmed.is_empty()
+                    || !row_trimmed.contains('|')
+                    || (header_piped && !row_trimmed.starts_with('|'))
+                {
                     break;
                 }
                 if !is_table_separator(row_trimmed) {
@@ -2548,10 +2568,22 @@ fn push_wrapped_spans(
     max_width: usize,
     out: &mut Vec<Line<'static>>,
 ) {
-    push_wrapped_spans_styled(
+    push_wrapped_spans_with_bar(first_prefix, rest_prefix, None, spans, max_width, out);
+}
+
+fn push_wrapped_spans_with_bar(
+    first_prefix: &'static str,
+    rest_prefix: &'static str,
+    bar: Option<(&'static str, Style)>,
+    spans: Vec<Span<'static>>,
+    max_width: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    push_wrapped_spans_inner(
         first_prefix,
         Style::default().fg(BORDER_DIM),
         rest_prefix,
+        bar,
         spans,
         max_width,
         out,
@@ -2566,11 +2598,40 @@ fn push_wrapped_spans_styled(
     max_width: usize,
     out: &mut Vec<Line<'static>>,
 ) {
+    push_wrapped_spans_inner(
+        first_prefix,
+        first_prefix_style,
+        rest_prefix,
+        None,
+        spans,
+        max_width,
+        out,
+    );
+}
+
+fn push_wrapped_spans_inner(
+    first_prefix: &'static str,
+    first_prefix_style: Style,
+    rest_prefix: &'static str,
+    bar: Option<(&'static str, Style)>,
+    spans: Vec<Span<'static>>,
+    max_width: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    let make_prefix = |is_first: bool| -> Vec<Span<'static>> {
+        let mut v = if is_first {
+            vec![Span::styled(first_prefix, first_prefix_style)]
+        } else {
+            vec![Span::styled(rest_prefix, Style::default().fg(BORDER_DIM))]
+        };
+        if let Some((bar_str, bar_style)) = bar {
+            v.push(Span::styled(bar_str, bar_style));
+        }
+        v
+    };
+
     if spans.is_empty() {
-        out.push(Line::from(vec![Span::styled(
-            first_prefix,
-            first_prefix_style,
-        )]));
+        out.push(Line::from(make_prefix(true)));
         return;
     }
 
@@ -2617,10 +2678,7 @@ fn push_wrapped_spans_styled(
         flush(cur, cur_ws.unwrap_or(false), &mut clusters);
     }
 
-    let mut current_spans: Vec<Span<'static>> = vec![Span::styled(
-        first_prefix,
-        first_prefix_style,
-    )];
+    let mut current_spans: Vec<Span<'static>> = make_prefix(true);
     let mut current_w = 0usize;
 
     for cluster in clusters {
@@ -2632,14 +2690,36 @@ fn push_wrapped_spans_styled(
 
         if current_w > 0 && current_w + cw > max_width {
             out.push(Line::from(current_spans));
-            current_spans = vec![Span::styled(
-                rest_prefix,
-                Style::default().fg(BORDER_DIM),
-            )];
+            current_spans = make_prefix(false);
             current_w = 0;
             if is_ws {
                 continue;
             }
+        }
+
+        // Break oversized single tokens (URLs, sha256 digests, long paths >= 20 cols) at char
+        // boundaries so they never clip past the right edge of the terminal.
+        if !is_ws && current_w == 0 && cw > max_width && cw >= 20 && max_width > 0 {
+            for (t, style) in segs {
+                let mut chunk = String::new();
+                for ch in t.chars() {
+                    let ch_w = ch.width().unwrap_or(0);
+                    if current_w > 0 && current_w + ch_w > max_width {
+                        if !chunk.is_empty() {
+                            current_spans.push(Span::styled(std::mem::take(&mut chunk), style));
+                        }
+                        out.push(Line::from(current_spans));
+                        current_spans = make_prefix(false);
+                        current_w = 0;
+                    }
+                    chunk.push(ch);
+                    current_w += ch_w;
+                }
+                if !chunk.is_empty() {
+                    current_spans.push(Span::styled(chunk, style));
+                }
+            }
+            continue;
         }
 
         current_w += cw;
@@ -2693,7 +2773,11 @@ fn parse_inline_with_base(text: &str, base_style: Style) -> Vec<Span<'static>> {
         if bytes[i] == b'*' {
             let after = &text[i + 1..];
             if after.chars().next().is_some_and(|c| !c.is_whitespace()) {
-                if let Some(end) = after.find('*').filter(|&e| e > 0) {
+                if let Some(end) = after.find('*').filter(|&e| {
+                    e > 0
+                        && !after[..e].ends_with(char::is_whitespace)
+                        && !after[e + 1..].starts_with('*')
+                }) {
                     if !buf.is_empty() {
                         spans.push(Span::styled(std::mem::take(&mut buf), base_style));
                     }
@@ -2852,5 +2936,45 @@ mod tests {
         let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(joined, text);
         assert!(spans.len() <= 5);
+    }
+
+    #[test]
+    fn wraps_long_code_and_keeps_left_border_bar() {
+        let md = "```bash\necho verylongtokenwithoutanyspaces1234567890abcdef\n```";
+        let mut out = Vec::new();
+        render_markdown_detail(md, 32, &mut out);
+        let rendered: Vec<String> = out
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let code_lines: Vec<&String> = rendered.iter().filter(|l| l.contains('│')).collect();
+        assert!(code_lines.len() >= 2, "expected wrapped code lines, got: {rendered:?}");
+    }
+
+    #[test]
+    fn trims_leading_blank_lines_before_prefix() {
+        let mut out = Vec::new();
+        render_markdown_detail("\n\nHello world", 60, &mut out);
+        let first: String = out[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(first.contains("⎿") && first.contains("Hello world"), "got: {first:?}");
+    }
+
+    #[test]
+    fn table_stops_before_non_piped_prose() {
+        let md = "| A | B |\n|---|---|\n| 1 | 2 |\nuse a || b here";
+        let mut out = Vec::new();
+        render_markdown_detail(md, 60, &mut out);
+        let rendered: Vec<String> = out
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let last = rendered.last().unwrap();
+        assert!(!last.contains('│') && last.contains("use a || b"), "got: {rendered:?}");
+    }
+
+    #[test]
+    fn italic_does_not_match_trailing_space_before_star() {
+        let spans = parse_inline_markdown("*a * b");
+        assert!(spans.iter().all(|s| !s.style.add_modifier.contains(Modifier::ITALIC)));
     }
 }
