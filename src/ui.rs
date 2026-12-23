@@ -1936,7 +1936,7 @@ fn render_containers_modal(
         .split(inner);
 
     let header_raw = format!(
-        "   {:<20} {:<16} {:<10} {:<8} {:<12} {}",
+        "    {:<20} {:<16} {:<10} {:<8} {:<12} {}",
         "NAME", "STATUS", "HEALTH", "CPU", "MEM", "PORTS"
     );
     let header = Line::from(vec![Span::styled(
@@ -1974,7 +1974,7 @@ fn render_containers_modal(
             .selected
             .min(modal_state.items.len().saturating_sub(1));
         let start = sel.saturating_sub(list_h.saturating_sub(1));
-        let ports_w = (chunks[1].width as usize).saturating_sub(74);
+        let ports_w = (chunks[1].width as usize).saturating_sub(75);
 
         let items: Vec<ListItem> = modal_state
             .items
@@ -2008,7 +2008,7 @@ fn render_containers_modal(
                 let ports = truncate_to_width(&c.ports, ports_w);
 
                 ListItem::new(Line::from(vec![
-                    Span::styled(if is_sel { "❯" } else { " " }, Style::default().fg(ACCENT).bg(bg)),
+                    Span::styled(if is_sel { " ❯" } else { "  " }, Style::default().fg(ACCENT).bg(bg)),
                     Span::styled(dot, Style::default().fg(dot_color).bg(bg)),
                     Span::styled(
                         format!("{name}{name_pad}"),
