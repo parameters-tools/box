@@ -104,7 +104,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         render_setup_modal(f, area, wizard);
     }
 
-    if let Some(modal) = &app.containers_modal {
+    if let Some(modal) = &mut app.containers_modal {
         render_containers_modal(f, area, modal);
     }
 
@@ -180,23 +180,26 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
         ]));
     }
 
+    let model_text = format!(
+        "{} ({})",
+        app.agent_config.model,
+        app.agent_config.provider.label()
+    );
+    let fixed_w = " Dir: ".width() + "   Model: ".width() + model_text.width();
+    let max_dir_w = (inner.width as usize).saturating_sub(fixed_w).max(10);
+    let ws_raw = app.workspace.display().to_string();
+    let ws_display = tail_to_width(&ws_raw, max_dir_w);
+
     lines.push(Line::from(vec![
         Span::styled(" Dir: ", Style::default().fg(TEXT_MUTED)),
         Span::styled(
-            app.workspace.display().to_string(),
+            ws_display,
             Style::default()
                 .fg(TEXT_PRIMARY)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled("   Model: ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            format!(
-                "{} ({})",
-                app.agent_config.model,
-                app.agent_config.provider.label()
-            ),
-            Style::default().fg(ACCENT_SOFT),
-        ),
+        Span::styled(model_text, Style::default().fg(ACCENT_SOFT)),
     ]));
 
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
@@ -328,7 +331,7 @@ fn render_feed_entry(
                     let gutter = if step.status == StepStatus::Running {
                         Span::styled("▎", Style::default().fg(role_color).add_modifier(Modifier::BOLD))
                     } else {
-                        Span::raw("")
+                        Span::raw(" ")
                     };
                     let mut s = vec![
                         Span::styled(branch, Style::default().fg(BORDER_DIM)),
@@ -397,7 +400,10 @@ fn render_feed_entry(
                 if show_output {
                     if let Some(out) = &step.output {
                         let cont = if is_last { "      " } else { "   │  " };
+                        let mut shown = 0usize;
+                        let total_out = out.lines().count();
                         for raw_l in out.lines().take(24) {
+                            shown += 1;
                             let line_style = if raw_l.starts_with("+ ") {
                                 Style::default().fg(SUCCESS)
                             } else if raw_l.starts_with("- ") {
@@ -408,6 +414,15 @@ fn render_feed_entry(
                             lines.push(Line::from(vec![
                                 Span::styled(cont, Style::default().fg(BORDER_DIM)),
                                 Span::styled(format!("   {raw_l}"), line_style),
+                            ]));
+                        }
+                        if total_out > shown {
+                            lines.push(Line::from(vec![
+                                Span::styled(cont, Style::default().fg(BORDER_DIM)),
+                                Span::styled(
+                                    format!("   … ({} more lines)", total_out - shown),
+                                    Style::default().fg(TEXT_MUTED),
+                                ),
                             ]));
                         }
                     }
@@ -606,12 +621,15 @@ fn render_cpu_sparkline(history: &[f64]) -> String {
     if history.is_empty() {
         return String::new();
     }
+    const MAX_SAMPLES: usize = 16;
+    let slice = if history.len() > MAX_SAMPLES {
+        &history[history.len() - MAX_SAMPLES..]
+    } else {
+        history
+    };
     const BARS: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let max_val = history
-        .iter()
-        .copied()
-        .fold(5.0_f64, f64::max);
-    history
+    let max_val = slice.iter().copied().fold(5.0_f64, f64::max);
+    slice
         .iter()
         .map(|&v| {
             let norm = (v / max_val).clamp(0.0, 1.0);
@@ -1809,21 +1827,35 @@ fn render_toast(f: &mut Frame, area: Rect, toast: &crate::app::ToastState) {
     f.render_widget(Paragraph::new(line).block(block), rect);
 }
 
+fn count_visual_lines(text: &str, width: usize) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    text.lines()
+        .map(|l| {
+            let w = l.width();
+            if w == 0 { 1 } else { w.div_ceil(width) }
+        })
+        .sum()
+}
+
 fn render_containers_modal(
     f: &mut Frame,
     area: Rect,
-    modal_state: &crate::app::ContainersModalState,
+    modal_state: &mut crate::app::ContainersModalState,
 ) {
     let modal = centered_rect(area, 96, 20);
     f.render_widget(Clear, modal);
 
-    let title = if let Some(pt) = &modal_state.peek_title {
+    let raw_title = if let Some(pt) = &modal_state.peek_title {
         format!(" {pt} (Esc/q back • ↑/↓/PgUp/PgDn scroll) ")
     } else if modal_state.loading {
         " Containers (/ps • Ctrl+P)  [refreshing…] ".to_string()
     } else {
         format!(" Containers (/ps • Ctrl+P)  [{}] ", modal_state.items.len())
     };
+    let max_title_w = (modal.width as usize).saturating_sub(4).max(12);
+    let title = truncate_to_width(&raw_title, max_title_w);
 
     let block = Block::default()
         .title(Span::styled(
@@ -1851,8 +1883,13 @@ fn render_containers_modal(
             .lines()
             .map(|l| Line::from(highlight_code_line(l, "log")))
             .collect();
-        let max_scroll = lines.len().saturating_sub(chunks[0].height as usize);
-        let scroll = (modal_state.peek_scroll as usize).min(max_scroll) as u16;
+        let visual_lines = count_visual_lines(body, chunks[0].width as usize);
+        let max_scroll = visual_lines.saturating_sub(chunks[0].height as usize);
+        // Clamp stored scroll offset to eliminate dead-zone scrolling past the end.
+        modal_state.peek_scroll = modal_state
+            .peek_scroll
+            .min(max_scroll.min(u16::MAX as usize) as u16);
+        let scroll = modal_state.peek_scroll;
         f.render_widget(
             Paragraph::new(Text::from(lines))
                 .scroll((scroll, 0))
@@ -1878,17 +1915,16 @@ fn render_containers_modal(
         ])
         .split(inner);
 
-    let header = Line::from(vec![
-        Span::styled(
-            format!(
-                "   {:<20} {:<16} {:<10} {:<8} {:<12} {}",
-                "NAME", "STATUS", "HEALTH", "CPU", "MEM", "PORTS"
-            ),
-            Style::default()
-                .fg(TEXT_MUTED)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
+    let header_raw = format!(
+        "   {:<20} {:<16} {:<10} {:<8} {:<12} {}",
+        "NAME", "STATUS", "HEALTH", "CPU", "MEM", "PORTS"
+    );
+    let header = Line::from(vec![Span::styled(
+        truncate_to_width(&header_raw, chunks[0].width as usize),
+        Style::default()
+            .fg(TEXT_MUTED)
+            .add_modifier(Modifier::BOLD),
+    )]);
     f.render_widget(Paragraph::new(header), chunks[0]);
 
     if let Some(err) = &modal_state.error {
@@ -1918,7 +1954,7 @@ fn render_containers_modal(
             .selected
             .min(modal_state.items.len().saturating_sub(1));
         let start = sel.saturating_sub(list_h.saturating_sub(1));
-        let ports_w = (chunks[1].width as usize).saturating_sub(74).max(8);
+        let ports_w = (chunks[1].width as usize).saturating_sub(74);
 
         let items: Vec<ListItem> = modal_state
             .items
@@ -2794,5 +2830,27 @@ mod tests {
         assert!(log.iter().any(|s| s.content == "ERROR" && s.style.fg == Some(ERROR)));
         assert!(log.iter().any(|s| s.content == "GET" && s.style.fg == Some(ACCENT)));
         assert!(log.iter().any(|s| s.content == "503" && s.style.fg == Some(ERROR)));
+    }
+
+    #[test]
+    fn sparkline_caps_sample_width() {
+        let samples: Vec<f64> = (0..40).map(|i| i as f64).collect();
+        let spark = render_cpu_sparkline(&samples);
+        assert_eq!(spark.chars().count(), 16);
+    }
+
+    #[test]
+    fn counts_visual_wrapped_lines() {
+        assert_eq!(count_visual_lines("1234567890\nhi", 4), 4);
+        assert_eq!(count_visual_lines("short\n\nline", 10), 3);
+    }
+
+    #[test]
+    fn shimmer_spans_batches_color_runs_without_losing_text() {
+        let text = "Thinking (step 2)…";
+        let spans = shimmer_spans(text, 4);
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, text);
+        assert!(spans.len() <= 5);
     }
 }
