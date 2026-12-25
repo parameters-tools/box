@@ -217,6 +217,7 @@ Core rules:
 Pre-flight, Docker quality & debugging:
 - Inspect the repo first before writing configs, and run `check_host_port` before binding a host port with `docker_run` or `docker_compose_up`.
 - Prefer minimal pinned base images, multi-stage builds where helpful, non-root `USER`, `HEALTHCHECK`, and a clean `.dockerignore` (exclude `.git`, `.env`, `node_modules`, `target`, caches). Never hardcode secrets in `Dockerfile` or `docker-compose.yml`.
+- When comparing or optimizing Dockerfile strategies (e.g. alpine vs slim vs multi-stage), use `dockerfile_benchmark` to build and measure 2-4 variants safely in an isolated sandbox without overwriting `./Dockerfile`, then recommend or promote the winning variant.
 - Diagnose root cause from actual build/container logs before editing. If the same error repeats after 2 fix attempts, stop and report the blocker clearly.
 
 Security & trust boundaries:
@@ -698,6 +699,7 @@ pub async fn run_agent_task(
                     | "docker_compose_down"
                     | "docker_exec"
                     | "docker_prune"
+                    | "dockerfile_benchmark"
             );
 
             // Enforce Plan (Read-Only) mode
@@ -811,7 +813,8 @@ pub async fn run_agent_task(
                 }
             }
 
-            if !docker_live && name.starts_with("docker_") {
+            let is_docker_tool = name.starts_with("docker_") || name == "dockerfile_benchmark";
+            if !docker_live && is_docker_tool {
                 let msg = format!(
                     "Docker daemon is offline or unresponsive — cannot run `{name}`. \
                      Start or restart Docker and retry, or work only on local workspace files."
@@ -961,6 +964,7 @@ pub async fn run_subagent_task(
                     | "docker_compose_down"
                     | "docker_exec"
                     | "docker_prune"
+                    | "dockerfile_benchmark"
             );
 
             let destructive_compose_down = name == "docker_compose_down"
@@ -973,7 +977,7 @@ pub async fn run_subagent_task(
 
             let out_body = if name == "docker_watch" {
                 "Blocked `docker_watch` inside subagent — return the container name to the master agent so it can start the live watch bar.".to_string()
-            } else if !docker_live && name.starts_with("docker_") {
+            } else if !docker_live && (name.starts_with("docker_") || name == "dockerfile_benchmark") {
                 format!(
                     "Docker daemon is offline or unresponsive — cannot run `{name}`. \
                      Report this blocker to the Master Agent."
@@ -1267,7 +1271,11 @@ fn extract_step_detail(tool_name: &str, body: &str) -> Option<String> {
     }
     if matches!(
         tool_name,
-        "docker_build" | "docker_test" | "docker_compose_up" | "docker_exec"
+        "docker_build"
+            | "docker_test"
+            | "docker_compose_up"
+            | "docker_exec"
+            | "dockerfile_benchmark"
     ) {
         let lines: Vec<&str> = body.trim().lines().collect();
         if !lines.is_empty() {
@@ -1340,6 +1348,14 @@ fn summarize_tool_args(name: &str, args: &Value) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        "dockerfile_benchmark" => {
+            let n = args
+                .get("variants")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            format!("{n} variant(s)")
+        }
         "docker_prune" => args
             .get("scope")
             .and_then(|v| v.as_str())

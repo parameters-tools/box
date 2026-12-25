@@ -512,6 +512,49 @@ pub fn tool_definitions_for(include_subagent: bool, read_only_only: bool) -> Val
                     "required": []
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "dockerfile_benchmark",
+                "description": "Safely build and benchmark 1-4 Dockerfile variants in an isolated temp sandbox (never overwrites ./Dockerfile). Measures image size, layer count, build time, and optional HTTP startup latency, cleans up all temporary images/containers, and returns a ranked Markdown comparison table.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "variants": {
+                            "type": "array",
+                            "description": "1 to 4 Dockerfile variants to build and compare sequentially.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {
+                                        "type": "string",
+                                        "description": "Short variant label, e.g. alpine, slim, multi-stage."
+                                    },
+                                    "dockerfile": {
+                                        "type": "string",
+                                        "description": "Full Dockerfile contents for this variant."
+                                    }
+                                },
+                                "required": ["name", "dockerfile"]
+                            }
+                        },
+                        "container_port": {
+                            "type": "integer",
+                            "description": "Optional container port to publish on 127.0.0.1 and HTTP-probe to measure startup latency."
+                        },
+                        "health_path": {
+                            "type": "string",
+                            "description": "Optional HTTP path to probe when container_port is set (default '/')."
+                        },
+                        "no_cache": {
+                            "type": "boolean",
+                            "description": "Pass --no-cache to docker build for fair cold-build timing (default true)."
+                        }
+                    },
+                    "required": ["variants"]
+                }
+            }
         }
     ])
     .as_array()
@@ -763,6 +806,41 @@ pub async fn execute_tool(workspace: &Path, name: &str, args: &Value) -> ToolOut
             tool_check_host_port(port)
         }
         "docker_network_volume_list" => tool_docker_network_volume_list().await,
+        "dockerfile_benchmark" => {
+            let variants: Vec<(String, String)> = args
+                .get("variants")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|item| {
+                            let name = item
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let dockerfile = item
+                                .get("dockerfile")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            (name, dockerfile)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let container_port = args
+                .get("container_port")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p > 0);
+            let health_path = args.get("health_path").and_then(|v| v.as_str());
+            let no_cache = args
+                .get("no_cache")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            tool_dockerfile_benchmark(workspace, &variants, container_port, health_path, no_cache)
+                .await
+        }
         _ => ToolOutput {
             ok: false,
             summary: format!("Unknown tool: {name}"),
@@ -2734,6 +2812,647 @@ async fn tool_docker_network_volume_list() -> ToolOutput {
     }
 }
 
+const BENCH_MAX_VARIANTS: usize = 4;
+const BENCH_MAX_DOCKERFILE_BYTES: usize = 64 * 1024;
+const BENCH_BUILD_TIMEOUT: Duration = Duration::from_secs(120);
+const BENCH_STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Clone)]
+struct BenchmarkResult {
+    name: String,
+    ok: bool,
+    size_bytes: Option<u64>,
+    build_secs: f64,
+    layers: Option<usize>,
+    startup_ms: Option<u64>,
+    probe_failed: bool,
+    status: String,
+    error_detail: Option<String>,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Best-effort cleanup guard that spawns `docker rm -f` / `docker rmi -f` if dropped before `disarm()`.
+struct DockerCleanupGuard {
+    subcmd: &'static str,
+    target: String,
+    active: bool,
+}
+
+impl DockerCleanupGuard {
+    fn container(name: String) -> Self {
+        Self {
+            subcmd: "rm",
+            target: name,
+            active: true,
+        }
+    }
+
+    fn image(tag: String) -> Self {
+        Self {
+            subcmd: "rmi",
+            target: tag,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for DockerCleanupGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::process::Command::new("docker")
+                .args([self.subcmd, "-f", "--", &self.target])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn sanitize_variant_tag(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '_');
+    if trimmed.is_empty() {
+        "v".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sanitize_table_cell(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c == '|' || c == '\n' || c == '\r' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() > 32 {
+        let mut s: String = trimmed.chars().take(31).collect();
+        s.push('…');
+        s
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_safe_health_path(path: Option<&str>) -> Result<String, String> {
+    let raw = path.unwrap_or("/").trim();
+    if raw.is_empty() {
+        return Ok("/".to_string());
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control() || c == '@' || c == '\\') {
+        return Err("Invalid health_path: must not contain whitespace, control chars, '@', or '\\'.".to_string());
+    }
+    let normalized = if raw.starts_with('/') {
+        raw.to_string()
+    } else {
+        format!("/{raw}")
+    };
+    if normalized.starts_with("//") {
+        return Err("Invalid health_path: must not start with '//'.".to_string());
+    }
+    Ok(normalized)
+}
+
+fn pick_benchmark_winner(results: &[BenchmarkResult]) -> Option<usize> {
+    results
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.ok && r.size_bytes.is_some())
+        .min_by_key(|(_, r)| {
+            (
+                r.probe_failed,
+                r.size_bytes.unwrap_or(u64::MAX),
+                (r.build_secs * 1000.0).round() as u64,
+                r.startup_ms.unwrap_or(u64::MAX),
+            )
+        })
+        .map(|(idx, _)| idx)
+}
+
+fn render_benchmark_table(results: &[BenchmarkResult], winner_idx: Option<usize>) -> String {
+    let mut out = String::from(
+        "| Variant | Size | Build | Layers | Startup | Status |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n",
+    );
+    for (idx, r) in results.iter().enumerate() {
+        let size_s = r.size_bytes.map(format_bytes).unwrap_or_else(|| "-".to_string());
+        let build_s = format!("{:.1}s", r.build_secs);
+        let layers_s = r
+            .layers
+            .map(|l| l.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let startup_s = if let Some(ms) = r.startup_ms {
+            format!("{ms}ms")
+        } else if r.probe_failed {
+            "fail".to_string()
+        } else {
+            "-".to_string()
+        };
+        let status_s = if winner_idx == Some(idx) {
+            if r.probe_failed {
+                "smallest (probe failed)".to_string()
+            } else {
+                "winner".to_string()
+            }
+        } else {
+            r.status.clone()
+        };
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} |\n",
+            r.name, size_s, build_s, layers_s, startup_s, status_s
+        ));
+    }
+
+    let errors: Vec<String> = results
+        .iter()
+        .filter_map(|r| {
+            r.error_detail
+                .as_ref()
+                .map(|d| format!("**{}**:\n{}", r.name, d.trim()))
+        })
+        .collect();
+    if !errors.is_empty() {
+        out.push_str("\nError details:\n");
+        out.push_str(&errors.join("\n\n"));
+        out.push('\n');
+    }
+    out
+}
+
+async fn probe_benchmark_container(
+    tag: &str,
+    container_name: &str,
+    container_port: u16,
+    health_path: &str,
+) -> (Option<u64>, bool, Option<String>) {
+    let mut cguard = DockerCleanupGuard::container(container_name.to_string());
+    let start = std::time::Instant::now();
+    let publish = format!("127.0.0.1:0:{container_port}");
+    let run_out = Command::new("docker")
+        .args([
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            container_name,
+            "-p",
+            &publish,
+            "--",
+            tag,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await;
+
+    let started = match run_out {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let _ = Command::new("docker")
+                .args(["rm", "-f", "--", container_name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            cguard.disarm();
+            return (
+                None,
+                true,
+                Some(if err.is_empty() {
+                    "docker run failed".to_string()
+                } else {
+                    err.lines().take(5).collect::<Vec<_>>().join("\n")
+                }),
+            );
+        }
+        Err(e) => {
+            cguard.disarm();
+            return (None, true, Some(format!("Failed to start container: {e}")));
+        }
+    };
+
+    let mut startup_ms = None;
+    let mut err_detail = None;
+
+    if started {
+        let port_spec = format!("{container_port}/tcp");
+        let port_out = Command::new("docker")
+            .args(["port", container_name, &port_spec])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output()
+            .await;
+
+        let host_port = port_out
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                s.lines()
+                    .next()
+                    .and_then(|l| l.trim().rsplit(':').next())
+                    .and_then(|p| p.parse::<u16>().ok())
+            });
+
+        if let Some(hp) = host_port {
+            if let Some(client) = http_client() {
+                let url = format!("http://127.0.0.1:{hp}{health_path}");
+                let deadline = std::time::Instant::now() + BENCH_STARTUP_TIMEOUT;
+                loop {
+                    let req = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        client.get(&url).send(),
+                    )
+                    .await;
+                    if let Ok(Ok(resp)) = req {
+                        if resp.status().as_u16() < 500 {
+                            startup_ms = Some(start.elapsed().as_millis() as u64);
+                            break;
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        err_detail = Some(format!(
+                            "Health probe timed out after {}s on {health_path}",
+                            BENCH_STARTUP_TIMEOUT.as_secs()
+                        ));
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            } else {
+                err_detail = Some("HTTP client unavailable for startup probe.".to_string());
+            }
+        } else {
+            err_detail = Some(format!(
+                "Could not resolve mapped host port for {container_port}/tcp."
+            ));
+        }
+    }
+
+    let _ = Command::new("docker")
+        .args(["rm", "-f", "--", container_name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    cguard.disarm();
+
+    let failed = startup_ms.is_none();
+    (startup_ms, failed, err_detail)
+}
+
+async fn tool_dockerfile_benchmark(
+    workspace: &Path,
+    variants: &[(String, String)],
+    container_port: Option<u16>,
+    health_path: Option<&str>,
+    no_cache: bool,
+) -> ToolOutput {
+    if variants.is_empty() || variants.len() > BENCH_MAX_VARIANTS {
+        return ToolOutput {
+            ok: false,
+            summary: format!("Invalid variant count ({})", variants.len()),
+            body: format!(
+                "Provide between 1 and {BENCH_MAX_VARIANTS} Dockerfile variants to benchmark."
+            ),
+        };
+    }
+
+    let norm_health_path = match normalize_safe_health_path(health_path) {
+        Ok(p) => p,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Invalid health_path".to_string(),
+                body: e,
+            };
+        }
+    };
+
+    for (idx, (raw_name, df)) in variants.iter().enumerate() {
+        if df.trim().is_empty() {
+            return ToolOutput {
+                ok: false,
+                summary: format!("Variant {} has empty Dockerfile", idx + 1),
+                body: format!(
+                    "Variant '{}' must include non-empty Dockerfile contents.",
+                    if raw_name.trim().is_empty() {
+                        format!("variant-{}", idx + 1)
+                    } else {
+                        raw_name.trim().to_string()
+                    }
+                ),
+            };
+        }
+        if df.len() > BENCH_MAX_DOCKERFILE_BYTES {
+            return ToolOutput {
+                ok: false,
+                summary: format!("Variant {} Dockerfile too large", idx + 1),
+                body: format!(
+                    "Each Dockerfile variant must be at most {} bytes.",
+                    BENCH_MAX_DOCKERFILE_BYTES
+                ),
+            };
+        }
+    }
+
+    let nonce = format!(
+        "{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            & 0xffff_ffff
+    );
+    let pid = std::process::id();
+    let sandbox_dir = std::env::temp_dir().join(format!("box-bench-{pid}-{nonce}"));
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    if let Err(e) = builder.create(&sandbox_dir) {
+        return ToolOutput {
+            ok: false,
+            summary: "Failed to create sandbox directory".to_string(),
+            body: format!("Could not create temp directory {}: {e}", sandbox_dir.display()),
+        };
+    }
+    let _dir_guard = TempDirGuard(sandbox_dir.clone());
+
+    let mut results = Vec::with_capacity(variants.len());
+    let mut cleaned_images = 0usize;
+    let mut cleanup_warnings = Vec::new();
+
+    for (idx, (raw_name, df)) in variants.iter().enumerate() {
+        let display_name = {
+            let cleaned = sanitize_table_cell(raw_name);
+            if cleaned.is_empty() {
+                format!("variant-{}", idx + 1)
+            } else {
+                cleaned
+            }
+        };
+        let safe_slug = sanitize_variant_tag(raw_name);
+        let tag = format!("box-bench-{safe_slug}-{idx}-{nonce}:latest");
+        if let Err(e) = validate_docker_ref(&tag, "benchmark tag") {
+            results.push(BenchmarkResult {
+                name: display_name,
+                ok: false,
+                size_bytes: None,
+                build_secs: 0.0,
+                layers: None,
+                startup_ms: None,
+                probe_failed: false,
+                status: "invalid tag".to_string(),
+                error_detail: Some(e),
+            });
+            continue;
+        }
+
+        let df_path = sandbox_dir.join(format!("Dockerfile.{idx}"));
+        if let Err(e) = std::fs::write(&df_path, df) {
+            results.push(BenchmarkResult {
+                name: display_name,
+                ok: false,
+                size_bytes: None,
+                build_secs: 0.0,
+                layers: None,
+                startup_ms: None,
+                probe_failed: false,
+                status: "write error".to_string(),
+                error_detail: Some(e.to_string()),
+            });
+            continue;
+        }
+
+        let mut img_guard = DockerCleanupGuard::image(tag.clone());
+        let mut cmd = Command::new("docker");
+        cmd.arg("build")
+            .arg("--progress=plain")
+            .arg("-f")
+            .arg(&df_path);
+        if no_cache {
+            cmd.arg("--no-cache");
+        }
+        cmd.arg("-t")
+            .arg(&tag)
+            .arg(".")
+            .current_dir(workspace)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let build_start = std::time::Instant::now();
+        let build_res = tokio::time::timeout(BENCH_BUILD_TIMEOUT, cmd.output()).await;
+        let build_secs = build_start.elapsed().as_secs_f64();
+
+        match build_res {
+            Err(_) => {
+                results.push(BenchmarkResult {
+                    name: display_name,
+                    ok: false,
+                    size_bytes: None,
+                    build_secs,
+                    layers: None,
+                    startup_ms: None,
+                    probe_failed: false,
+                    status: format!("timeout ({}s)", BENCH_BUILD_TIMEOUT.as_secs()),
+                    error_detail: None,
+                });
+            }
+            Ok(Err(e)) => {
+                results.push(BenchmarkResult {
+                    name: display_name,
+                    ok: false,
+                    size_bytes: None,
+                    build_secs,
+                    layers: None,
+                    startup_ms: None,
+                    probe_failed: false,
+                    status: "spawn error".to_string(),
+                    error_detail: Some(e.to_string()),
+                });
+            }
+            Ok(Ok(output)) if !output.status.success() => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let combined = format!("{stdout}\n{stderr}");
+                let (_, snippet) = compress_docker_build_output(&tag, false, &combined);
+                results.push(BenchmarkResult {
+                    name: display_name,
+                    ok: false,
+                    size_bytes: None,
+                    build_secs,
+                    layers: None,
+                    startup_ms: None,
+                    probe_failed: false,
+                    status: "build failed".to_string(),
+                    error_detail: Some(snippet),
+                });
+            }
+            Ok(Ok(_)) => {
+                let inspect_out = Command::new("docker")
+                    .args([
+                        "image",
+                        "inspect",
+                        "-f",
+                        "{{.Size}} {{len .RootFS.Layers}}",
+                        &tag,
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .output()
+                    .await;
+
+                let (size_bytes, layers) = inspect_out
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| {
+                        let s = String::from_utf8_lossy(&o.stdout);
+                        let mut parts = s.split_whitespace();
+                        let sz = parts.next()?.parse::<u64>().ok()?;
+                        let ly = parts.next()?.parse::<usize>().ok()?;
+                        Some((Some(sz), Some(ly)))
+                    })
+                    .unwrap_or((None, None));
+
+                let (startup_ms, probe_failed, probe_err) = if let Some(port) = container_port {
+                    let cname = format!("box-bench-c-{pid}-{idx}-{nonce}");
+                    probe_benchmark_container(&tag, &cname, port, &norm_health_path).await
+                } else {
+                    (None, false, None)
+                };
+
+                let status = if probe_failed {
+                    "probe failed".to_string()
+                } else {
+                    "ok".to_string()
+                };
+
+                results.push(BenchmarkResult {
+                    name: display_name,
+                    ok: true,
+                    size_bytes,
+                    build_secs,
+                    layers,
+                    startup_ms,
+                    probe_failed,
+                    status,
+                    error_detail: probe_err,
+                });
+            }
+        }
+
+        // Remove the temporary image immediately after inspecting/probing.
+        let rmi = Command::new("docker")
+            .args(["rmi", "-f", "--", &tag])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await;
+        img_guard.disarm();
+        match rmi {
+            Ok(o) if o.status.success() => cleaned_images += 1,
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                // Ignore expected "No such image" on failed/timed-out builds.
+                if !err.to_lowercase().contains("no such image") && !err.is_empty() {
+                    cleanup_warnings.push(format!("{tag}: {err}"));
+                }
+            }
+            Err(e) => cleanup_warnings.push(format!("{tag}: {e}")),
+        }
+    }
+
+    let winner_idx = pick_benchmark_winner(&results);
+    let any_ok = results.iter().any(|r| r.ok);
+    let mut body = render_benchmark_table(&results, winner_idx);
+    body.push_str(&format!(
+        "\nCleanup: removed {cleaned_images} temporary image(s) and sandbox directory."
+    ));
+    if !cleanup_warnings.is_empty() {
+        body.push_str("\nCleanup warnings:\n");
+        body.push_str(&cleanup_warnings.join("\n"));
+    }
+
+    let summary = if let Some(idx) = winner_idx {
+        let w = &results[idx];
+        let sz = w
+            .size_bytes
+            .map(format_bytes)
+            .unwrap_or_else(|| "?".to_string());
+        format!(
+            "Benchmarked {} variant(s) — winner: {} ({sz}, {:.1}s)",
+            results.len(),
+            w.name,
+            w.build_secs
+        )
+    } else if any_ok {
+        format!("Benchmarked {} variant(s)", results.len())
+    } else {
+        format!("All {} benchmark variant(s) failed", results.len())
+    };
+
+    ToolOutput {
+        ok: any_ok,
+        summary,
+        body,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2747,10 +3466,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_definitions_has_twentytwo_tools() {
+    fn tool_definitions_has_twentythree_tools() {
         let defs = tool_definitions();
         let arr = defs.as_array().unwrap();
-        assert_eq!(arr.len(), 22);
+        assert_eq!(arr.len(), 23);
+        assert!(arr
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("dockerfile_benchmark")));
         let sub_tool = arr
             .iter()
             .find(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("spawn_subagent"))
@@ -2760,7 +3482,7 @@ mod tests {
         assert!(props.get("approved_plan").is_some());
         let sub = tool_definitions_filtered(false);
         let sub_arr = sub.as_array().unwrap();
-        assert_eq!(sub_arr.len(), 20);
+        assert_eq!(sub_arr.len(), 21);
         assert!(!sub_arr
             .iter()
             .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("docker_watch")));
@@ -2895,5 +3617,134 @@ mod tests {
             "permission denied while trying to connect to the Docker daemon socket"
         ));
         assert!(!is_docker_daemon_error("No such container: web"));
+    }
+
+    #[test]
+    fn format_bytes_human_readable() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(15 * 1024 * 1024), "15.0 MiB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GiB");
+    }
+
+    #[test]
+    fn picks_smallest_passing_benchmark_winner() {
+        let results = vec![
+            BenchmarkResult {
+                name: "broken".to_string(),
+                ok: false,
+                size_bytes: None,
+                build_secs: 1.0,
+                layers: None,
+                startup_ms: None,
+                probe_failed: false,
+                status: "build failed".to_string(),
+                error_detail: None,
+            },
+            BenchmarkResult {
+                name: "slim".to_string(),
+                ok: true,
+                size_bytes: Some(120 * 1024 * 1024),
+                build_secs: 5.0,
+                layers: Some(8),
+                startup_ms: Some(400),
+                probe_failed: false,
+                status: "ok".to_string(),
+                error_detail: None,
+            },
+            BenchmarkResult {
+                name: "alpine-bad-boot".to_string(),
+                ok: true,
+                size_bytes: Some(10 * 1024 * 1024),
+                build_secs: 2.0,
+                layers: Some(4),
+                startup_ms: None,
+                probe_failed: true,
+                status: "probe failed".to_string(),
+                error_detail: None,
+            },
+            BenchmarkResult {
+                name: "alpine-ok".to_string(),
+                ok: true,
+                size_bytes: Some(25 * 1024 * 1024),
+                build_secs: 3.0,
+                layers: Some(5),
+                startup_ms: Some(180),
+                probe_failed: false,
+                status: "ok".to_string(),
+                error_detail: None,
+            },
+        ];
+        assert_eq!(pick_benchmark_winner(&results), Some(3));
+        let table = render_benchmark_table(&results, Some(3));
+        assert!(table.contains("| alpine-ok | 25.0 MiB | 3.0s | 5 | 180ms | winner |"));
+        assert!(table.contains("| alpine-bad-boot | 10.0 MiB | 2.0s | 4 | fail | probe failed |"));
+    }
+
+    #[test]
+    fn sanitize_variant_tag_cleans_chars() {
+        assert_eq!(sanitize_variant_tag("Multi-Stage Alpine!"), "multi-stage-alpine");
+        assert_eq!(sanitize_variant_tag("///"), "v");
+        assert_eq!(sanitize_variant_tag("  --slim_v2-- "), "slim_v2");
+        assert!(sanitize_variant_tag("a".repeat(50).as_str()).len() <= 24);
+    }
+
+    #[test]
+    fn normalize_safe_health_path_rejects_bad_chars() {
+        assert_eq!(normalize_safe_health_path(None).unwrap(), "/");
+        assert_eq!(normalize_safe_health_path(Some("")).unwrap(), "/");
+        assert_eq!(normalize_safe_health_path(Some("health")).unwrap(), "/health");
+        assert_eq!(normalize_safe_health_path(Some("/api/v1/ready")).unwrap(), "/api/v1/ready");
+        assert!(normalize_safe_health_path(Some("//evil.com/x")).is_err());
+        assert!(normalize_safe_health_path(Some("/@evil.com")).is_err());
+        assert!(normalize_safe_health_path(Some("/bad path")).is_err());
+        assert!(normalize_safe_health_path(Some("/a\nb")).is_err());
+    }
+
+    #[tokio::test]
+    async fn benchmark_rejects_empty_and_too_many_variants() {
+        let ws = std::env::temp_dir();
+        let empty = tool_dockerfile_benchmark(&ws, &[], None, None, true).await;
+        assert!(!empty.ok);
+        let five: Vec<(String, String)> = (0..5)
+            .map(|i| (format!("v{i}"), "FROM scratch\n".to_string()))
+            .collect();
+        let too_many = tool_dockerfile_benchmark(&ws, &five, None, None, true).await;
+        assert!(!too_many.ok);
+        let blank_df = tool_dockerfile_benchmark(
+            &ws,
+            &[("empty".to_string(), "   ".to_string())],
+            None,
+            None,
+            true,
+        )
+        .await;
+        assert!(!blank_df.ok);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_docker_benchmark_smoke() {
+        let ws = std::env::temp_dir().join(format!("box-bench-live-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let variants = vec![
+            (
+                "alpine".to_string(),
+                "FROM alpine:3.21\nRUN echo ok > /ok.txt\n".to_string(),
+            ),
+            (
+                "nginx".to_string(),
+                "FROM nginx:alpine\nRUN echo '<h1>ok</h1>' > /usr/share/nginx/html/index.html\n"
+                    .to_string(),
+            ),
+        ];
+        let out = tool_dockerfile_benchmark(&ws, &variants, Some(80), Some("/"), true).await;
+        let _ = std::fs::remove_dir_all(&ws);
+        println!("SUMMARY: {}\nBODY:\n{}", out.summary, out.body);
+        assert!(out.ok);
+        assert!(out.body.contains("alpine"));
+        assert!(out.body.contains("nginx"));
+        assert!(out.body.contains("Cleanup: removed 2 temporary image(s)"));
+        assert!(out.body.contains("winner"));
     }
 }
