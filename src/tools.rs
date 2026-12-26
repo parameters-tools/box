@@ -328,6 +328,14 @@ pub fn tool_definitions_for(include_subagent: bool, read_only_only: bool) -> Val
                             "type": "array",
                             "items": { "type": "string" },
                             "description": "Optional environment variables in KEY=VALUE format."
+                        },
+                        "network": {
+                            "type": "string",
+                            "description": "Optional Docker network to attach the container to on creation (--network)."
+                        },
+                        "network_alias": {
+                            "type": "string",
+                            "description": "Optional DNS alias on the attached user-defined network (--network-alias; requires network)."
                         }
                     },
                     "required": ["tag"]
@@ -510,6 +518,45 @@ pub fn tool_definitions_for(include_subagent: bool, read_only_only: bool) -> Val
                     "type": "object",
                     "properties": {},
                     "required": []
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "docker_network_manage",
+                "description": "Create a Docker network or connect/disconnect a running container to/from a network (`docker network create|connect|disconnect`).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["create", "connect", "disconnect"],
+                            "description": "Operation to perform: create a network, connect a container, or disconnect a container."
+                        },
+                        "network": {
+                            "type": "string",
+                            "description": "Docker network name (alphanumeric, '_', '.', '-')."
+                        },
+                        "driver": {
+                            "type": "string",
+                            "enum": ["bridge", "overlay", "macvlan", "ipvlan", "none"],
+                            "description": "Network driver for action='create' (default 'bridge')."
+                        },
+                        "internal": {
+                            "type": "boolean",
+                            "description": "Restrict external access for action='create' (--internal, default false)."
+                        },
+                        "container": {
+                            "type": "string",
+                            "description": "Container name or ID (required for action='connect' and action='disconnect')."
+                        },
+                        "alias": {
+                            "type": "string",
+                            "description": "Optional network-scoped DNS alias for action='connect' (--alias)."
+                        }
+                    },
+                    "required": ["action", "network"]
                 }
             }
         },
@@ -733,7 +780,19 @@ pub async fn execute_tool(workspace: &Path, name: &str, args: &Value) -> ToolOut
                         .collect()
                 })
                 .unwrap_or_default();
-            tool_docker_run(tag, name, host_port, container_port, restart, &env).await
+            let network = args.get("network").and_then(|v| v.as_str());
+            let network_alias = args.get("network_alias").and_then(|v| v.as_str());
+            tool_docker_run(
+                tag,
+                name,
+                host_port,
+                container_port,
+                restart,
+                &env,
+                network,
+                network_alias,
+            )
+            .await
         }
         "docker_watch" => {
             let container = args.get("container").and_then(|v| v.as_str()).unwrap_or("");
@@ -806,6 +865,18 @@ pub async fn execute_tool(workspace: &Path, name: &str, args: &Value) -> ToolOut
             tool_check_host_port(port)
         }
         "docker_network_volume_list" => tool_docker_network_volume_list().await,
+        "docker_network_manage" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let network = args.get("network").and_then(|v| v.as_str()).unwrap_or("");
+            let driver = args.get("driver").and_then(|v| v.as_str());
+            let internal = args
+                .get("internal")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let container = args.get("container").and_then(|v| v.as_str());
+            let alias = args.get("alias").and_then(|v| v.as_str());
+            tool_docker_network_manage(action, network, driver, internal, container, alias).await
+        }
         "dockerfile_benchmark" => {
             let variants: Vec<(String, String)> = args
                 .get("variants")
@@ -928,6 +999,33 @@ fn validate_docker_ref<'a>(value: &'a str, label: &str) -> Result<&'a str, Strin
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@'))
     {
         return Err(format!("Invalid {label}: contains disallowed characters."));
+    }
+    Ok(v)
+}
+
+fn validate_docker_name<'a>(value: &'a str, label: &str) -> Result<&'a str, String> {
+    let v = value.trim();
+    if v.is_empty() {
+        return Err(format!("Missing {label}."));
+    }
+    if v.len() > 128 {
+        return Err(format!("Invalid {label}: exceeds 128 characters."));
+    }
+    let Some(first) = v.chars().next() else {
+        return Err(format!("Missing {label}."));
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err(format!(
+            "Invalid {label}: must start with an ASCII letter or digit."
+        ));
+    }
+    if !v
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!(
+            "Invalid {label}: only ASCII letters, digits, '.', '_', and '-' are allowed."
+        ));
     }
     Ok(v)
 }
@@ -2012,6 +2110,8 @@ async fn tool_docker_run(
     container_port: Option<u16>,
     restart: Option<&str>,
     env: &[String],
+    network: Option<&str>,
+    network_alias: Option<&str>,
 ) -> ToolOutput {
     let tag = match validate_docker_ref(tag, "image tag") {
         Ok(t) => t,
@@ -2043,6 +2143,44 @@ async fn tool_docker_run(
 
     if let Some(r) = restart.filter(|s| matches!(*s, "no" | "unless-stopped" | "always")) {
         cmd.arg("--restart").arg(r);
+    }
+
+    let clean_network = network.map(str::trim).filter(|s| !s.is_empty());
+    let clean_alias = network_alias.map(str::trim).filter(|s| !s.is_empty());
+    if clean_alias.is_some() && clean_network.is_none() {
+        return ToolOutput {
+            ok: false,
+            summary: "Missing network for network_alias".to_string(),
+            body: "Provide `network` when specifying `network_alias`.".to_string(),
+        };
+    }
+    if let Some(net) = clean_network {
+        match validate_docker_name(net, "network name") {
+            Ok(valid) => {
+                cmd.arg("--network").arg(valid);
+            }
+            Err(e) => {
+                return ToolOutput {
+                    ok: false,
+                    summary: "Invalid network name".to_string(),
+                    body: e,
+                };
+            }
+        }
+    }
+    if let Some(alias) = clean_alias {
+        match validate_docker_name(alias, "network alias") {
+            Ok(valid) => {
+                cmd.arg("--network-alias").arg(valid);
+            }
+            Err(e) => {
+                return ToolOutput {
+                    ok: false,
+                    summary: "Invalid network alias".to_string(),
+                    body: e,
+                };
+            }
+        }
     }
 
     if let (Some(hp), Some(cp)) = (host_port, container_port) {
@@ -2110,13 +2248,29 @@ async fn tool_docker_run(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "(none)".to_string());
 
-    let display_name = name.unwrap_or(&short_id);
+    let display_name = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&short_id);
     if running {
+        let nets = Command::new("docker")
+            .args([
+                "inspect",
+                "-f",
+                "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+                &container_id,
+            ])
+            .output()
+            .await
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(none)".to_string());
         ToolOutput {
             ok: true,
             summary: format!("Started {display_name} ({short_id}) from {tag}"),
             body: format!(
-                "Container ID: {short_id}\nImage: {tag}\nRunning: true\nPorts:\n{port_info}"
+                "Container ID: {short_id}\nImage: {tag}\nRunning: true\nNetworks: {nets}\nPorts:\n{port_info}"
             ),
         }
     } else {
@@ -2812,6 +2966,162 @@ async fn tool_docker_network_volume_list() -> ToolOutput {
     }
 }
 
+async fn tool_docker_network_manage(
+    action: &str,
+    network: &str,
+    driver: Option<&str>,
+    internal: bool,
+    container: Option<&str>,
+    alias: Option<&str>,
+) -> ToolOutput {
+    let act = action.trim().to_ascii_lowercase();
+    let net = match validate_docker_name(network, "network name") {
+        Ok(n) => n,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Invalid network name".to_string(),
+                body: e,
+            };
+        }
+    };
+
+    let mut cmd = Command::new("docker");
+    cmd.arg("network").kill_on_drop(true);
+
+    let (ok_summary, fail_label) = match act.as_str() {
+        "create" => {
+            let drv = driver.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("bridge");
+            if !matches!(drv, "bridge" | "overlay" | "macvlan" | "ipvlan" | "none") {
+                return ToolOutput {
+                    ok: false,
+                    summary: format!("Unsupported network driver: {drv}"),
+                    body: "Allowed drivers: bridge, overlay, macvlan, ipvlan, none.".to_string(),
+                };
+            }
+            cmd.arg("create").arg("--driver").arg(drv);
+            if internal {
+                cmd.arg("--internal");
+            }
+            cmd.arg("--").arg(net);
+            let mode = if internal {
+                format!("{drv}, internal")
+            } else {
+                drv.to_string()
+            };
+            (
+                format!("Created network {net} ({mode})"),
+                format!("create network {net}"),
+            )
+        }
+        "connect" => {
+            let c_raw = container.unwrap_or("");
+            let cont = match validate_docker_ref(c_raw, "container name or ID") {
+                Ok(c) => c,
+                Err(e) => {
+                    return ToolOutput {
+                        ok: false,
+                        summary: "Invalid container for network connect".to_string(),
+                        body: e,
+                    };
+                }
+            };
+            cmd.arg("connect");
+            let alias_note = if let Some(a_raw) = alias.map(str::trim).filter(|s| !s.is_empty()) {
+                match validate_docker_name(a_raw, "network alias") {
+                    Ok(a) => {
+                        cmd.arg("--alias").arg(a);
+                        format!(" (alias: {a})")
+                    }
+                    Err(e) => {
+                        return ToolOutput {
+                            ok: false,
+                            summary: "Invalid network alias".to_string(),
+                            body: e,
+                        };
+                    }
+                }
+            } else {
+                String::new()
+            };
+            cmd.arg("--").arg(net).arg(cont);
+            (
+                format!("Connected {cont} to network {net}{alias_note}"),
+                format!("connect {cont} to {net}"),
+            )
+        }
+        "disconnect" => {
+            let c_raw = container.unwrap_or("");
+            let cont = match validate_docker_ref(c_raw, "container name or ID") {
+                Ok(c) => c,
+                Err(e) => {
+                    return ToolOutput {
+                        ok: false,
+                        summary: "Invalid container for network disconnect".to_string(),
+                        body: e,
+                    };
+                }
+            };
+            cmd.arg("disconnect").arg("--").arg(net).arg(cont);
+            (
+                format!("Disconnected {cont} from network {net}"),
+                format!("disconnect {cont} from {net}"),
+            )
+        }
+        _ => {
+            return ToolOutput {
+                ok: false,
+                summary: format!("Unknown network action: {action}"),
+                body: "Use action='create', 'connect', or 'disconnect'.".to_string(),
+            };
+        }
+    };
+
+    match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let body = if stdout.is_empty() {
+                ok_summary.clone()
+            } else {
+                format!("{ok_summary}\nID: {stdout}")
+            };
+            ToolOutput {
+                ok: true,
+                summary: ok_summary,
+                body,
+            }
+        }
+        Ok(Ok(out)) => {
+            let err = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .trim()
+            .to_string();
+            ToolOutput {
+                ok: false,
+                summary: format!("Failed to {fail_label}"),
+                body: if err.is_empty() {
+                    format!("docker network exited with {}", out.status)
+                } else {
+                    err
+                },
+            }
+        }
+        Ok(Err(e)) => ToolOutput {
+            ok: false,
+            summary: format!("Failed to {fail_label}"),
+            body: e.to_string(),
+        },
+        Err(_) => ToolOutput {
+            ok: false,
+            summary: format!("Timed out trying to {fail_label}"),
+            body: "Command exceeded 20s timeout.".to_string(),
+        },
+    }
+}
+
 const BENCH_MAX_VARIANTS: usize = 4;
 const BENCH_MAX_DOCKERFILE_BYTES: usize = 64 * 1024;
 const BENCH_BUILD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -3466,13 +3776,23 @@ mod tests {
     }
 
     #[test]
-    fn tool_definitions_has_twentythree_tools() {
+    fn tool_definitions_has_twentyfour_tools() {
         let defs = tool_definitions();
         let arr = defs.as_array().unwrap();
-        assert_eq!(arr.len(), 23);
+        assert_eq!(arr.len(), 24);
         assert!(arr
             .iter()
             .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("dockerfile_benchmark")));
+        assert!(arr
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("docker_network_manage")));
+        let run_tool = arr
+            .iter()
+            .find(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("docker_run"))
+            .unwrap();
+        let run_props = run_tool.pointer("/function/parameters/properties").unwrap();
+        assert!(run_props.get("network").is_some());
+        assert!(run_props.get("network_alias").is_some());
         let sub_tool = arr
             .iter()
             .find(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("spawn_subagent"))
@@ -3482,10 +3802,17 @@ mod tests {
         assert!(props.get("approved_plan").is_some());
         let sub = tool_definitions_filtered(false);
         let sub_arr = sub.as_array().unwrap();
-        assert_eq!(sub_arr.len(), 21);
+        assert_eq!(sub_arr.len(), 22);
         assert!(!sub_arr
             .iter()
             .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("docker_watch")));
+        // Confirm mutating network tool is excluded in read-only mode
+        let ro = tool_definitions_for(true, true);
+        assert!(!ro
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("docker_network_manage")));
     }
 
     #[test]
@@ -3746,5 +4073,115 @@ mod tests {
         assert!(out.body.contains("nginx"));
         assert!(out.body.contains("Cleanup: removed 2 temporary image(s)"));
         assert!(out.body.contains("winner"));
+    }
+
+    #[test]
+    fn validates_docker_names_strictly() {
+        assert!(validate_docker_name("app-net", "network").is_ok());
+        assert!(validate_docker_name("backend_v2.1", "network").is_ok());
+        assert!(validate_docker_name("0net", "network").is_ok());
+        assert!(validate_docker_name("", "network").is_err());
+        assert!(validate_docker_name("-bad", "network").is_err());
+        assert!(validate_docker_name(".hidden", "network").is_err());
+        assert!(validate_docker_name("bad:name", "network").is_err());
+        assert!(validate_docker_name("org/net", "network").is_err());
+        assert!(validate_docker_name("a@b", "network").is_err());
+        assert!(validate_docker_name("bad name", "network").is_err());
+        assert!(validate_docker_name(&"a".repeat(129), "network").is_err());
+    }
+
+    #[tokio::test]
+    async fn network_manage_and_run_reject_invalid_inputs() {
+        let bad_act = tool_docker_network_manage("destroy", "my-net", None, false, None, None).await;
+        assert!(!bad_act.ok);
+        let bad_drv = tool_docker_network_manage("create", "my-net", Some("wireguard"), false, None, None).await;
+        assert!(!bad_drv.ok);
+        let bad_net = tool_docker_network_manage("create", "-flag", None, false, None, None).await;
+        assert!(!bad_net.ok);
+        let missing_c = tool_docker_network_manage("connect", "my-net", None, false, None, None).await;
+        assert!(!missing_c.ok);
+        let bad_alias = tool_docker_network_manage("connect", "my-net", None, false, Some("web"), Some("bad/alias")).await;
+        assert!(!bad_alias.ok);
+        let alias_no_net = tool_docker_run("alpine:3.21", None, None, None, None, &[], None, Some("api")).await;
+        assert!(!alias_no_net.ok);
+        assert!(alias_no_net.summary.contains("Missing network"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_docker_network_smoke() {
+        let pid = std::process::id();
+        let net = format!("box-net-test-{pid}");
+        let internal_net = format!("box-net-int-{pid}");
+        let c1 = format!("box-net-c1-{pid}");
+        let c2 = format!("box-net-c2-{pid}");
+
+        // Ensure clean slate before & after even on assertion failure
+        let cleanup = || async {
+            let _ = Command::new("docker")
+                .args(["rm", "-f", "--", &c1, &c2])
+                .output()
+                .await;
+            let _ = Command::new("docker")
+                .args(["network", "rm", "--", &net, &internal_net])
+                .output()
+                .await;
+        };
+        cleanup().await;
+
+        let create = tool_docker_network_manage("create", &net, Some("bridge"), false, None, None).await;
+        println!("CREATE: {} | {}", create.summary, create.body);
+        assert!(create.ok, "create failed: {}", create.body);
+
+        let dup = tool_docker_network_manage("create", &net, Some("bridge"), false, None, None).await;
+        assert!(!dup.ok, "duplicate network create should fail");
+
+        let create_int = tool_docker_network_manage("create", &internal_net, Some("bridge"), true, None, None).await;
+        println!("CREATE_INTERNAL: {} | {}", create_int.summary, create_int.body);
+        assert!(create_int.ok, "internal create failed: {}", create_int.body);
+
+        // Start c1 via tool_docker_run attached to network on creation with alias "svc-one"
+        let run1 = tool_docker_run(
+            "nginx:alpine",
+            Some(&c1),
+            None,
+            None,
+            None,
+            &[],
+            Some(&net),
+            Some("svc-one"),
+        )
+        .await;
+        println!("RUN1: {} | {}", run1.summary, run1.body);
+        assert!(run1.ok, "tool_docker_run failed: {}", run1.body);
+        assert!(run1.body.contains(&net), "expected network name in run1 body: {}", run1.body);
+
+        // Start c2 on default bridge, then connect it dynamically with docker_network_manage
+        let run2 = Command::new("docker")
+            .args(["run", "-d", "--name", &c2, "alpine:3.21", "sleep", "30"])
+            .output()
+            .await
+            .unwrap();
+        assert!(run2.status.success(), "c2 failed: {}", String::from_utf8_lossy(&run2.stderr));
+
+        let conn = tool_docker_network_manage("connect", &net, None, false, Some(&c2), Some("svc-two")).await;
+        println!("CONNECT: {} | {}", conn.summary, conn.body);
+        assert!(conn.ok, "connect failed: {}", conn.body);
+
+        // Verify Docker DNS resolves svc-one from c2 over the shared user-defined network
+        let dns = tool_docker_exec(&c2, &["getent".to_string(), "hosts".to_string(), "svc-one".to_string()]).await;
+        println!("DNS_BEFORE: {} | {}", dns.summary, dns.body);
+        assert!(dns.ok, "DNS resolution failed: {}", dns.body);
+
+        // Verify disconnect detaches cleanly and removes DNS visibility
+        let disc = tool_docker_network_manage("disconnect", &net, None, false, Some(&c2), None).await;
+        println!("DISCONNECT: {} | {}", disc.summary, disc.body);
+        assert!(disc.ok, "disconnect failed: {}", disc.body);
+
+        let dns_after = tool_docker_exec(&c2, &["getent".to_string(), "hosts".to_string(), "svc-one".to_string()]).await;
+        println!("DNS_AFTER: {} | {}", dns_after.summary, dns_after.body);
+        assert!(!dns_after.ok, "expected DNS resolution to fail after disconnect");
+
+        cleanup().await;
     }
 }

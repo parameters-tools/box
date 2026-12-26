@@ -218,6 +218,7 @@ Pre-flight, Docker quality & debugging:
 - Inspect the repo first before writing configs, and run `check_host_port` before binding a host port with `docker_run` or `docker_compose_up`.
 - Prefer minimal pinned base images, multi-stage builds where helpful, non-root `USER`, `HEALTHCHECK`, and a clean `.dockerignore` (exclude `.git`, `.env`, `node_modules`, `target`, caches). Never hardcode secrets in `Dockerfile` or `docker-compose.yml`.
 - When comparing or optimizing Dockerfile strategies (e.g. alpine vs slim vs multi-stage), use `dockerfile_benchmark` to build and measure 2-4 variants safely in an isolated sandbox without overwriting `./Dockerfile`, then recommend or promote the winning variant.
+- Use `docker_network_manage` to create custom networks (`bridge`, `internal`, etc.) or connect/disconnect running containers, and pass `network` / `network_alias` to `docker_run` when attaching a container at creation time.
 - Diagnose root cause from actual build/container logs before editing. If the same error repeats after 2 fix attempts, stop and report the blocker clearly.
 
 Security & trust boundaries:
@@ -700,6 +701,7 @@ pub async fn run_agent_task(
                     | "docker_exec"
                     | "docker_prune"
                     | "dockerfile_benchmark"
+                    | "docker_network_manage"
             );
 
             // Enforce Plan (Read-Only) mode
@@ -965,6 +967,7 @@ pub async fn run_subagent_task(
                     | "docker_exec"
                     | "docker_prune"
                     | "dockerfile_benchmark"
+                    | "docker_network_manage"
             );
 
             let destructive_compose_down = name == "docker_compose_down"
@@ -1313,11 +1316,24 @@ fn summarize_tool_args(name: &str, args: &Value) -> String {
                 .get("tag")
                 .and_then(|v| v.as_str())
                 .unwrap_or("box-app:latest");
-            if let Some(name) = args.get("name").and_then(|v| v.as_str()) {
-                format!("{tag} --name {name}")
-            } else {
-                tag.to_string()
+            let mut parts = vec![tag.to_string()];
+            if let Some(name) = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("--name {name}"));
             }
+            if let Some(net) = args
+                .get("network")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("net:{net}"));
+            }
+            parts.join(" ")
         }
         "docker_test" => {
             let tag = args
@@ -1355,6 +1371,20 @@ fn summarize_tool_args(name: &str, args: &Value) -> String {
                 .map(|a| a.len())
                 .unwrap_or(0);
             format!("{n} variant(s)")
+        }
+        "docker_network_manage" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let net = args.get("network").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(c) = args
+                .get("container")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("{action} {c} ({net})")
+            } else {
+                format!("{action} {net}")
+            }
         }
         "docker_prune" => args
             .get("scope")
