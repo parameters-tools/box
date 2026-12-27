@@ -707,10 +707,16 @@ pub async fn execute_tool(workspace: &Path, name: &str, args: &Value) -> ToolOut
                 .get("tag")
                 .and_then(|v| v.as_str())
                 .unwrap_or("box-app:latest");
-            let port = args
-                .get("container_port")
-                .and_then(|v| v.as_u64())
-                .map(|p| p as u16);
+            let port = match parse_port_arg(args, "container_port") {
+                Ok(p) => p,
+                Err(e) => {
+                    return ToolOutput {
+                        ok: false,
+                        summary: "Invalid container_port".to_string(),
+                        body: e,
+                    };
+                }
+            };
             let health_path = args.get("health_path").and_then(|v| v.as_str());
             let cmd: Vec<String> = args
                 .get("command")
@@ -762,14 +768,26 @@ pub async fn execute_tool(workspace: &Path, name: &str, args: &Value) -> ToolOut
                 .and_then(|v| v.as_str())
                 .unwrap_or("box-app:latest");
             let name = args.get("name").and_then(|v| v.as_str());
-            let host_port = args
-                .get("host_port")
-                .and_then(|v| v.as_u64())
-                .map(|p| p as u16);
-            let container_port = args
-                .get("container_port")
-                .and_then(|v| v.as_u64())
-                .map(|p| p as u16);
+            let host_port = match parse_port_arg(args, "host_port") {
+                Ok(p) => p,
+                Err(e) => {
+                    return ToolOutput {
+                        ok: false,
+                        summary: "Invalid host_port".to_string(),
+                        body: e,
+                    };
+                }
+            };
+            let container_port = match parse_port_arg(args, "container_port") {
+                Ok(p) => p,
+                Err(e) => {
+                    return ToolOutput {
+                        ok: false,
+                        summary: "Invalid container_port".to_string(),
+                        body: e,
+                    };
+                }
+            };
             let restart = args.get("restart").and_then(|v| v.as_str());
             let env: Vec<String> = args
                 .get("env")
@@ -860,10 +878,15 @@ pub async fn execute_tool(workspace: &Path, name: &str, args: &Value) -> ToolOut
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
             tool_write_project_file(workspace, rel, content)
         }
-        "check_host_port" => {
-            let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-            tool_check_host_port(port)
-        }
+        "check_host_port" => match parse_port_arg(args, "port") {
+            Ok(Some(port)) => tool_check_host_port(port),
+            Ok(None) => tool_check_host_port(0),
+            Err(e) => ToolOutput {
+                ok: false,
+                summary: "Invalid port".to_string(),
+                body: e,
+            },
+        },
         "docker_network_volume_list" => tool_docker_network_volume_list().await,
         "docker_network_manage" => {
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
@@ -979,6 +1002,24 @@ fn resolve_safe_path(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
     }
 
     Ok(workspace.join(p))
+}
+
+fn parse_port_arg(args: &Value, key: &str) -> Result<Option<u16>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = val.as_u64() else {
+        return Err(format!("`{key}` must be an integer between 1 and 65535."));
+    };
+    if n == 0 || n > u16::MAX as u64 {
+        return Err(format!(
+            "`{key}` ({n}) is out of range — must be between 1 and 65535."
+        ));
+    }
+    Ok(Some(n as u16))
 }
 
 fn validate_docker_ref<'a>(value: &'a str, label: &str) -> Result<&'a str, String> {
@@ -1334,18 +1375,23 @@ fn compress_docker_build_output(tag: &str, ok: bool, combined: &str) -> (String,
         })
         .collect();
 
-    let snippet = if let Some(err_idx) = useful.iter().position(|l| {
-        let low = l.to_lowercase();
-        low.contains("error:")
-            || low.contains("failed to solve")
-            || low.contains("returned a non-zero code")
-            || low.contains("exit code:")
-    }) {
-        let start = err_idx.saturating_sub(8);
-        let end = (err_idx + 22).min(useful.len());
+    let anchor = useful
+        .iter()
+        .rposition(|l| {
+            let low = l.to_lowercase();
+            low.contains("failed to solve")
+                || low.contains("returned a non-zero code")
+                || low.contains("exit code:")
+                || l.trim_start().starts_with("ERROR:")
+        })
+        .or_else(|| useful.iter().rposition(|l| l.to_lowercase().contains("error:")));
+
+    let snippet = if let Some(err_idx) = anchor {
+        let start = err_idx.saturating_sub(24);
+        let end = (err_idx + 10).min(useful.len());
         useful[start..end].join("\n")
-    } else if useful.len() > 30 {
-        useful[useful.len() - 30..].join("\n")
+    } else if useful.len() > 35 {
+        useful[useful.len() - 35..].join("\n")
     } else {
         useful.join("\n")
     };
@@ -1373,6 +1419,7 @@ async fn tool_docker_build(workspace: &Path, tag: &str) -> ToolOutput {
         .current_dir(workspace)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .output()
         .await;
 
@@ -1456,7 +1503,17 @@ async fn tool_docker_test(
         };
     }
 
-    // Long-running server test: run detached with ephemeral host port (-p 127.0.0.1:0:<port>)
+    // Long-running server test: validate health_path before spawning container
+    let norm_health_path = match normalize_safe_health_path(health_path) {
+        Ok(p) => p,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Invalid health_path".to_string(),
+                body: e,
+            };
+        }
+    };
     let port = container_port.unwrap_or(8080);
     let run_out = Command::new("docker")
         .arg("run")
@@ -1465,6 +1522,7 @@ async fn tool_docker_test(
         .arg("-p")
         .arg(format!("127.0.0.1:0:{port}"))
         .arg(tag)
+        .kill_on_drop(true)
         .output()
         .await;
 
@@ -1485,6 +1543,7 @@ async fn tool_docker_test(
             };
         }
     };
+    let mut cguard = DockerCleanupGuard::container(container_id.clone());
 
     // Wait briefly for server startup
     tokio::time::sleep(Duration::from_millis(1800)).await;
@@ -1526,18 +1585,7 @@ async fn tool_docker_test(
         if let Ok(po) = port_out {
             let mapping = String::from_utf8_lossy(&po.stdout);
             if let Some(host_port) = mapping.lines().next().and_then(|l| l.rsplit(':').next()) {
-                let path = health_path.unwrap_or("/");
-                let safe_path = if path.chars().any(|c| c.is_whitespace() || c.is_control() || c == '@') {
-                    "/"
-                } else {
-                    path
-                };
-                let normalized = if safe_path.starts_with('/') {
-                    safe_path.to_string()
-                } else {
-                    format!("/{safe_path}")
-                };
-                let url = format!("http://127.0.0.1:{}{normalized}", host_port.trim());
+                let url = format!("http://127.0.0.1:{}{norm_health_path}", host_port.trim());
                 if let Some(c) = http_client() {
                     match c.get(&url).send().await {
                         Ok(resp) => {
@@ -1562,6 +1610,7 @@ async fn tool_docker_test(
         .stderr(Stdio::null())
         .status()
         .await;
+    cguard.disarm();
 
     let ok = is_running && http_ok;
     let summary = if ok {
@@ -2592,7 +2641,8 @@ fn tool_write_compose(workspace: &Path, compose_yaml: &str) -> ToolOutput {
 async fn tool_docker_compose_up(workspace: &Path, service: Option<&str>) -> ToolOutput {
     let mut cmd = Command::new("docker");
     cmd.args(["compose", "up", "-d", "--build"])
-        .current_dir(workspace);
+        .current_dir(workspace)
+        .kill_on_drop(true);
     if let Some(s) = service.map(str::trim).filter(|s| !s.is_empty()) {
         match validate_docker_ref(s, "service name") {
             Ok(valid) => {
@@ -2657,7 +2707,9 @@ async fn tool_docker_compose_up(workspace: &Path, service: Option<&str>) -> Tool
 
 async fn tool_docker_compose_down(workspace: &Path, volumes: bool) -> ToolOutput {
     let mut cmd = Command::new("docker");
-    cmd.args(["compose", "down"]).current_dir(workspace);
+    cmd.args(["compose", "down"])
+        .current_dir(workspace)
+        .kill_on_drop(true);
     if volumes {
         cmd.arg("-v");
     }
@@ -2710,7 +2762,7 @@ async fn tool_docker_exec(container: &str, cmd_args: &[String]) -> ToolOutput {
     }
 
     let mut cmd = Command::new("docker");
-    cmd.arg("exec").arg(container);
+    cmd.arg("exec").arg(container).kill_on_drop(true);
     for a in cmd_args {
         cmd.arg(a);
     }
@@ -2753,14 +2805,27 @@ async fn tool_docker_exec(container: &str, cmd_args: &[String]) -> ToolOutput {
 }
 
 async fn tool_docker_prune(scope: &str) -> ToolOutput {
-    let args: Vec<&str> = match scope {
+    let clean_scope = scope.trim().to_ascii_lowercase();
+    let args: Vec<&str> = match clean_scope.as_str() {
+        "" | "images" => vec!["image", "prune", "-f"],
         "containers" => vec!["container", "prune", "-f"],
         "builder" => vec!["builder", "prune", "-f"],
         "all" => vec!["system", "prune", "-f"],
-        _ => vec!["image", "prune", "-f"],
+        _ => {
+            return ToolOutput {
+                ok: false,
+                summary: format!("Invalid prune scope: {scope}"),
+                body: "Allowed scopes: images, containers, builder, all.".to_string(),
+            };
+        }
     };
 
-    match Command::new("docker").args(&args).output().await {
+    match Command::new("docker")
+        .args(&args)
+        .kill_on_drop(true)
+        .output()
+        .await
+    {
         Ok(out) => {
             let text = format!(
                 "{}\n{}",
@@ -4183,5 +4248,57 @@ mod tests {
         assert!(!dns_after.ok, "expected DNS resolution to fail after disconnect");
 
         cleanup().await;
+    }
+
+    #[test]
+    fn parse_port_arg_rejects_overflow_and_zero() {
+        assert_eq!(parse_port_arg(&json!({}), "port").unwrap(), None);
+        assert_eq!(parse_port_arg(&json!({"port": null}), "port").unwrap(), None);
+        assert_eq!(parse_port_arg(&json!({"port": 8080}), "port").unwrap(), Some(8080));
+        assert_eq!(parse_port_arg(&json!({"port": 65535}), "port").unwrap(), Some(65535));
+        assert!(parse_port_arg(&json!({"port": 0}), "port").is_err());
+        assert!(parse_port_arg(&json!({"port": 65536}), "port").is_err());
+        assert!(parse_port_arg(&json!({"port": 70000}), "port").is_err());
+        assert!(parse_port_arg(&json!({"port": -1}), "port").is_err());
+        assert!(parse_port_arg(&json!({"port": "8080"}), "port").is_err());
+    }
+
+    #[tokio::test]
+    async fn docker_prune_and_test_reject_invalid_inputs() {
+        let bad_prune = tool_docker_prune("networks").await;
+        assert!(!bad_prune.ok);
+        assert!(bad_prune.summary.contains("Invalid prune scope"));
+
+        let bad_path = tool_docker_test("alpine:3.21", Some(80), Some("//evil.com/p"), &[]).await;
+        assert!(!bad_path.ok);
+        assert!(bad_path.summary.contains("Invalid health_path"));
+
+        let bad_path2 = tool_docker_test("alpine:3.21", Some(80), Some("/@evil.com"), &[]).await;
+        assert!(!bad_path2.ok);
+        assert!(bad_path2.summary.contains("Invalid health_path"));
+    }
+
+    #[test]
+    fn compress_docker_build_anchors_on_last_fatal_error() {
+        let mut lines = vec!["#2 [1/4] downloading error-utils-1.0.tar.gz".to_string()];
+        lines.push("#2 note: harmless error: string in package description".to_string());
+        for i in 0..30 {
+            lines.push(format!("#3 [2/4] step noise line {i}"));
+        }
+        lines.push("#4 [3/4] RUN cargo build".to_string());
+        lines.push("#4 1.23 error[E0308]: mismatched types ROOT_CAUSE_MARKER".to_string());
+        for i in 0..14 {
+            lines.push(format!("#4 1.24 compiler trace line {i}"));
+        }
+        lines.push("ERROR: failed to solve: process did not complete successfully: exit code: 101".to_string());
+        let log = lines.join("\n");
+
+        let (_, snippet) = compress_docker_build_output("app:1", false, &log);
+        assert!(
+            snippet.contains("ROOT_CAUSE_MARKER"),
+            "root cause line was clipped:\n{snippet}"
+        );
+        assert!(snippet.contains("ERROR: failed to solve"));
+        assert!(!snippet.contains("harmless error:"));
     }
 }

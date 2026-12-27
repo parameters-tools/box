@@ -1447,6 +1447,44 @@ async fn call_llm(
             let mut tool_calls_acc: Vec<Value> = Vec::new();
             let mut buf: Vec<u8> = Vec::new();
 
+            let mut handle_ollama_line = |raw_line: &[u8]| {
+                let line = String::from_utf8_lossy(raw_line);
+                let line = line.trim();
+                if line.is_empty() {
+                    return;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(line) {
+                    if let Some(msg) = val.get("message") {
+                        if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
+                            if !c.is_empty() {
+                                content_acc.push_str(c);
+                                let _ = tx.send(AgentUpdate::StreamDelta(c.to_string()));
+                            }
+                        }
+                        if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                            tool_calls_acc.extend(tcs.iter().cloned());
+                        }
+                    }
+                    if val.get("done").and_then(|v| v.as_bool()) == Some(true) {
+                        let prompt = val
+                            .get("prompt_eval_count")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let completion = val
+                            .get("eval_count")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        if prompt > 0 || completion > 0 {
+                            let _ = tx.send(AgentUpdate::Usage(TokenUsage {
+                                prompt_tokens: prompt,
+                                completion_tokens: completion,
+                                total_tokens: prompt + completion,
+                            }));
+                        }
+                    }
+                }
+            };
+
             while let Some(bytes) = resp
                 .chunk()
                 .await
@@ -1456,47 +1494,15 @@ async fn call_llm(
 
                 let mut start = 0;
                 while let Some(nl) = buf[start..].iter().position(|&b| b == b'\n') {
-                    let raw_line = &buf[start..start + nl];
+                    handle_ollama_line(&buf[start..start + nl]);
                     start += nl + 1;
-                    let line = String::from_utf8_lossy(raw_line);
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if let Ok(val) = serde_json::from_str::<Value>(line) {
-                        if let Some(msg) = val.get("message") {
-                            if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
-                                if !c.is_empty() {
-                                    content_acc.push_str(c);
-                                    let _ = tx.send(AgentUpdate::StreamDelta(c.to_string()));
-                                }
-                            }
-                            if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
-                                tool_calls_acc.extend(tcs.iter().cloned());
-                            }
-                        }
-                        if val.get("done").and_then(|v| v.as_bool()) == Some(true) {
-                            let prompt = val
-                                .get("prompt_eval_count")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            let completion = val
-                                .get("eval_count")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            if prompt > 0 || completion > 0 {
-                                let _ = tx.send(AgentUpdate::Usage(TokenUsage {
-                                    prompt_tokens: prompt,
-                                    completion_tokens: completion,
-                                    total_tokens: prompt + completion,
-                                }));
-                            }
-                        }
-                    }
                 }
                 if start > 0 {
                     buf.drain(..start);
                 }
+            }
+            if !buf.is_empty() {
+                handle_ollama_line(&buf);
             }
 
             let mut msg = json!({
@@ -1542,6 +1548,79 @@ async fn call_llm(
             let mut tc_acc: Vec<(String, String, String)> = Vec::new();
             let mut buf: Vec<u8> = Vec::new();
 
+            let mut handle_sse_line = |raw_line: &[u8]| {
+                let line = String::from_utf8_lossy(raw_line);
+                let line = line.trim();
+                if line.is_empty() || !line.starts_with("data:") {
+                    return;
+                }
+                let data = line.trim_start_matches("data:").trim();
+                if data == "[DONE]" {
+                    return;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(data) else {
+                    return;
+                };
+                if let Some(u) = val.get("usage").and_then(|v| v.as_object()) {
+                    let prompt = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let completion = u
+                        .get("completion_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let total = u
+                        .get("total_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(prompt + completion);
+                    if total > 0 {
+                        let _ = tx.send(AgentUpdate::Usage(TokenUsage {
+                            prompt_tokens: prompt,
+                            completion_tokens: completion,
+                            total_tokens: total,
+                        }));
+                    }
+                }
+                let Some(delta) = val
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("delta"))
+                else {
+                    return;
+                };
+
+                if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
+                    if !c.is_empty() {
+                        content_acc.push_str(c);
+                        let _ = tx.send(AgentUpdate::StreamDelta(c.to_string()));
+                    }
+                }
+                if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
+                    reasoning_acc.push_str(r);
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                        if idx > 64 {
+                            continue;
+                        }
+                        while tc_acc.len() <= idx {
+                            tc_acc.push((String::new(), String::new(), String::new()));
+                        }
+                        if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                            tc_acc[idx].0.push_str(id);
+                        }
+                        if let Some(func) = tc.get("function") {
+                            if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                                tc_acc[idx].1.push_str(name);
+                            }
+                            if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                                tc_acc[idx].2.push_str(args);
+                            }
+                        }
+                    }
+                }
+            };
+
             while let Some(bytes) = resp
                 .chunk()
                 .await
@@ -1551,79 +1630,15 @@ async fn call_llm(
 
                 let mut start = 0;
                 while let Some(nl) = buf[start..].iter().position(|&b| b == b'\n') {
-                    let raw_line = &buf[start..start + nl];
+                    handle_sse_line(&buf[start..start + nl]);
                     start += nl + 1;
-                    let line = String::from_utf8_lossy(raw_line);
-                    let line = line.trim();
-                    if line.is_empty() || !line.starts_with("data:") {
-                        continue;
-                    }
-                    let data = line.trim_start_matches("data:").trim();
-                    if data == "[DONE]" {
-                        continue;
-                    }
-                    let Ok(val) = serde_json::from_str::<Value>(data) else {
-                        continue;
-                    };
-                    if let Some(u) = val.get("usage").and_then(|v| v.as_object()) {
-                        let prompt = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let completion = u
-                            .get("completion_tokens")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let total = u
-                            .get("total_tokens")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(prompt + completion);
-                        if total > 0 {
-                            let _ = tx.send(AgentUpdate::Usage(TokenUsage {
-                                prompt_tokens: prompt,
-                                completion_tokens: completion,
-                                total_tokens: total,
-                            }));
-                        }
-                    }
-                    let Some(delta) = val
-                        .get("choices")
-                        .and_then(|c| c.as_array())
-                        .and_then(|a| a.first())
-                        .and_then(|c| c.get("delta"))
-                    else {
-                        continue;
-                    };
-
-                    if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
-                        if !c.is_empty() {
-                            content_acc.push_str(c);
-                            let _ = tx.send(AgentUpdate::StreamDelta(c.to_string()));
-                        }
-                    }
-                    if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
-                        reasoning_acc.push_str(r);
-                    }
-                    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                        for tc in tcs {
-                            let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                            while tc_acc.len() <= idx {
-                                tc_acc.push((String::new(), String::new(), String::new()));
-                            }
-                            if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                                tc_acc[idx].0.push_str(id);
-                            }
-                            if let Some(func) = tc.get("function") {
-                                if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
-                                    tc_acc[idx].1.push_str(name);
-                                }
-                                if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
-                                    tc_acc[idx].2.push_str(args);
-                                }
-                            }
-                        }
-                    }
                 }
                 if start > 0 {
                     buf.drain(..start);
                 }
+            }
+            if !buf.is_empty() {
+                handle_sse_line(&buf);
             }
 
             let mut msg = json!({
