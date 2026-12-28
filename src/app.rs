@@ -1052,6 +1052,7 @@ impl App {
             let mut was_running = false;
             let mut alerted = false;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 tokio::select! {
@@ -1059,23 +1060,26 @@ impl App {
                     _ = interval.tick() => {
                         match probe_container_watch(&container).await {
                             Ok(snap) => {
-                                let crashed = !snap.running && (was_running || snap.exit_code != 0);
-                                let restarted = prev_restarts.is_some_and(|r| snap.restarts > r);
+                                let running = snap.running;
+                                let exit_code = snap.exit_code;
+                                let restarts = snap.restarts;
                                 let unhealthy = snap.health == "unhealthy";
+                                let crashed = !running && (was_running || exit_code != 0);
+                                let restarted = prev_restarts.is_some_and(|r| restarts > r);
 
-                                was_running = snap.running;
-                                prev_restarts = Some(snap.restarts);
+                                was_running = running;
+                                prev_restarts = Some(restarts);
 
-                                let _ = tx.send(AgentUpdate::WatchTick(snap.clone()));
+                                let _ = tx.send(AgentUpdate::WatchTick(snap));
 
                                 if !alerted && (crashed || restarted || unhealthy) {
                                     alerted = true;
                                     let reason = if crashed {
-                                        format!("Container exited (code {})", snap.exit_code)
+                                        format!("Container exited (code {exit_code})")
                                     } else if unhealthy {
                                         "Container healthcheck reported unhealthy".to_string()
                                     } else {
-                                        format!("Container restarted (count: {})", snap.restarts)
+                                        format!("Container restarted (count: {restarts})")
                                     };
                                     let logs = fetch_container_logs(&container, 40).await;
                                     let _ = tx.send(AgentUpdate::WatchAlert {
@@ -1083,7 +1087,7 @@ impl App {
                                         reason,
                                         logs,
                                     });
-                                } else if snap.running && snap.health != "unhealthy" {
+                                } else if running && !unhealthy {
                                     alerted = false;
                                 }
                             }

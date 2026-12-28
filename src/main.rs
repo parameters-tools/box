@@ -81,6 +81,7 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
 
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(80));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_docker_check = std::time::Instant::now();
     let docker_check_inflight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut needs_redraw = true;

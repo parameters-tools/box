@@ -17,7 +17,7 @@ use crate::app::PermissionMode;
 use crate::config::{SavedConfig, load_saved_config};
 use crate::tools::{
     ContainerSummary, WatchSnapshot, check_docker_daemon_async, execute_tool,
-    is_docker_daemon_error, resolve_safe_subdir, tool_definitions_for,
+    is_docker_daemon_error, resolve_safe_subdir, tool_definitions_cached,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,7 +431,7 @@ pub async fn run_agent_task(
     };
     messages.push(json!({ "role": "user", "content": user_goal }));
 
-    let tools = tool_definitions_for(true, permission_mode == PermissionMode::Plan);
+    let tools = tool_definitions_cached(true, permission_mode == PermissionMode::Plan);
     let client = match llm_http_client() {
         Ok(c) => c,
         Err(e) => {
@@ -453,7 +453,7 @@ pub async fn run_agent_task(
 
         let req_messages = prune_stale_tool_outputs(&messages, 2, 600);
         let llm_res = tokio::select! {
-            res = call_llm(&client, &config, &req_messages, &tools, &tx) => res,
+            res = call_llm(&client, &config, &req_messages, tools, &tx) => res,
             _ = &mut cancel_rx => {
                 let _ = tx.send(AgentUpdate::Cancelled);
                 let _ = tx.send(AgentUpdate::Finished);
@@ -919,7 +919,7 @@ pub async fn run_subagent_task(
         json!({ "role": "system", "content": sys }),
         json!({ "role": "user", "content": task }),
     ];
-    let tools = tool_definitions_for(
+    let tools = tool_definitions_cached(
         false,
         mode == PermissionMode::Plan || mode == PermissionMode::Ask,
     );
@@ -927,7 +927,7 @@ pub async fn run_subagent_task(
 
     for _ in 0..12 {
         let req_messages = prune_stale_tool_outputs(&messages, 2, 600);
-        let assistant_msg = call_llm(client, config, &req_messages, &tools, &quiet_tx).await?;
+        let assistant_msg = call_llm(client, config, &req_messages, tools, &quiet_tx).await?;
         let tool_calls = assistant_msg
             .get("tool_calls")
             .and_then(|tc| tc.as_array())

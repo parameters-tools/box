@@ -92,9 +92,30 @@ pub fn tool_definitions_filtered(include_subagent: bool) -> Value {
     tool_definitions_for(include_subagent, false)
 }
 
+/// Mode-aware tool definitions cached once per `(include_subagent, read_only_only)` combination.
+pub fn tool_definitions_cached(include_subagent: bool, read_only_only: bool) -> &'static Value {
+    static MASTER_ALL: OnceLock<Value> = OnceLock::new();
+    static MASTER_RO: OnceLock<Value> = OnceLock::new();
+    static SUB_ALL: OnceLock<Value> = OnceLock::new();
+    static SUB_RO: OnceLock<Value> = OnceLock::new();
+
+    let slot = match (include_subagent, read_only_only) {
+        (true, false) => &MASTER_ALL,
+        (true, true) => &MASTER_RO,
+        (false, false) => &SUB_ALL,
+        (false, true) => &SUB_RO,
+    };
+    slot.get_or_init(|| build_tool_definitions_for(include_subagent, read_only_only))
+}
+
 /// Mode-aware tool definitions: filters to read-only tools when `read_only_only` is true,
 /// avoiding wasted schema tokens and blocked tool calls in `Plan` / read-only modes.
+#[cfg(test)]
 pub fn tool_definitions_for(include_subagent: bool, read_only_only: bool) -> Value {
+    tool_definitions_cached(include_subagent, read_only_only).clone()
+}
+
+fn build_tool_definitions_for(include_subagent: bool, read_only_only: bool) -> Value {
     let mut list = json!([
         {
             "type": "function",
@@ -1116,11 +1137,17 @@ fn tool_inspect_repo(workspace: &Path) -> ToolOutput {
         "dist",
     ];
 
+    const MAX_TOP_ENTRIES: usize = 120;
+    let mut top_truncated = false;
     if let Ok(rd) = std::fs::read_dir(workspace) {
         for entry in rd.flatten() {
             let fname = entry.file_name().to_string_lossy().to_string();
             if ignore.contains(&fname.as_str()) {
                 continue;
+            }
+            if entries.len() >= MAX_TOP_ENTRIES {
+                top_truncated = true;
+                break;
             }
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if is_dir {
@@ -1138,6 +1165,9 @@ fn tool_inspect_repo(workspace: &Path) -> ToolOutput {
         }
     }
     entries.sort();
+    if top_truncated {
+        entries.push(format!("... (listing capped at {MAX_TOP_ENTRIES} entries)"));
+    }
 
     let manifests = [
         "Dockerfile",
@@ -2280,18 +2310,41 @@ async fn tool_docker_run(
 
     tokio::time::sleep(Duration::from_millis(900)).await;
 
-    let running = Command::new("docker")
-        .args(["inspect", "-f", "{{.State.Running}}", &container_id])
-        .output()
-        .await
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
-        .unwrap_or(false);
+    // Single combined inspect + concurrent port lookup (replaces 3 sequential docker CLI spawns).
+    let (inspect_res, port_res) = tokio::join!(
+        Command::new("docker")
+            .args([
+                "inspect",
+                "-f",
+                "{{.State.Running}}\n{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+                &container_id,
+            ])
+            .kill_on_drop(true)
+            .output(),
+        Command::new("docker")
+            .args(["port", &container_id])
+            .kill_on_drop(true)
+            .output(),
+    );
 
-    let port_info = Command::new("docker")
-        .args(["port", &container_id])
-        .output()
-        .await
+    let (running, nets) = inspect_res
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            let text = String::from_utf8_lossy(&o.stdout);
+            let mut lines = text.lines();
+            let is_up = lines.next().map(str::trim) == Some("true");
+            let net_list = lines
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("(none)")
+                .to_string();
+            (is_up, net_list)
+        })
+        .unwrap_or((false, "(none)".to_string()));
+
+    let port_info = port_res
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
@@ -2302,19 +2355,6 @@ async fn tool_docker_run(
         .filter(|s| !s.is_empty())
         .unwrap_or(&short_id);
     if running {
-        let nets = Command::new("docker")
-            .args([
-                "inspect",
-                "-f",
-                "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}",
-                &container_id,
-            ])
-            .output()
-            .await
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "(none)".to_string());
         ToolOutput {
             ok: true,
             summary: format!("Started {display_name} ({short_id}) from {tag}"),
@@ -4300,5 +4340,32 @@ mod tests {
         );
         assert!(snippet.contains("ERROR: failed to solve"));
         assert!(!snippet.contains("harmless error:"));
+    }
+
+    #[test]
+    fn tool_definitions_cached_returns_same_static_pointer() {
+        let a = tool_definitions_cached(true, false);
+        let b = tool_definitions_cached(true, false);
+        assert!(std::ptr::eq(a, b));
+        let ro = tool_definitions_cached(true, true);
+        assert!(!std::ptr::eq(a, ro));
+        assert_eq!(a.as_array().unwrap().len(), 24);
+        assert_eq!(ro.as_array().unwrap().len(), 9);
+        assert_eq!(tool_definitions_cached(false, false).as_array().unwrap().len(), 22);
+        assert_eq!(tool_definitions_cached(false, true).as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn inspect_repo_caps_large_directories() {
+        let ws = std::env::temp_dir().join(format!("box-cap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        for i in 0..140 {
+            std::fs::write(ws.join(format!("file_{i:03}.txt")), "x").unwrap();
+        }
+        let out = tool_inspect_repo(&ws);
+        let _ = std::fs::remove_dir_all(&ws);
+        assert!(out.ok);
+        assert!(out.body.contains("listing capped at 120 entries"));
     }
 }

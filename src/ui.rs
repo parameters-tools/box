@@ -80,11 +80,21 @@ pub fn render(f: &mut Frame, app: &mut App) {
     render_input_bar(f, chunks[4], app);
 
     if !has_modal(app) {
-        let ac_matches = matching_commands(&app.input);
-        if !ac_matches.is_empty() {
-            render_autocomplete(f, chunks[4], &ac_matches, app.autocomplete_idx);
-        } else if let Some((_, files)) = app.matching_at_files() {
-            render_at_autocomplete(f, chunks[4], &files, app.autocomplete_idx);
+        let showed_slash = if app.input.starts_with('/') {
+            let ac_matches = matching_commands(&app.input);
+            if !ac_matches.is_empty() {
+                render_autocomplete(f, chunks[4], &ac_matches, app.autocomplete_idx);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !showed_slash && app.input.contains('@') {
+            if let Some((_, files)) = app.matching_at_files() {
+                render_at_autocomplete(f, chunks[4], &files, app.autocomplete_idx);
+            }
         }
     }
 
