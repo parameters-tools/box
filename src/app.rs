@@ -1566,29 +1566,59 @@ async fn run_self_update() -> Result<String, String> {
     #[cfg(not(unix))]
     std::fs::create_dir_all(&tmp_dir)
         .map_err(|e| format!("Cannot create temp update dir: {e}"))?;
+    struct UpdateTempDirGuard(PathBuf);
+    impl Drop for UpdateTempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _tmp_guard = UpdateTempDirGuard(tmp_dir.clone());
+
     let tarball = tmp_dir.join("box-linux-x86_64.tar.gz");
     let sums = tmp_dir.join("SHA256SUMS");
 
     let base_url = "https://github.com/parameters-tools/box/releases/latest/download";
     let dl_tar = tokio::process::Command::new("curl")
-        .args(["-fsSL", &format!("{base_url}/box-linux-x86_64.tar.gz"), "-o"])
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "60",
+            "--max-filesize",
+            "52428800",
+            &format!("{base_url}/box-linux-x86_64.tar.gz"),
+            "-o",
+        ])
         .arg(&tarball)
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| format!("curl failed: {e}"))?;
     if !dl_tar.status.success() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err("Failed to download release archive".to_string());
     }
 
     let dl_sums = tokio::process::Command::new("curl")
-        .args(["-fsSL", &format!("{base_url}/SHA256SUMS"), "-o"])
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "30",
+            "--max-filesize",
+            "65536",
+            &format!("{base_url}/SHA256SUMS"),
+            "-o",
+        ])
         .arg(&sums)
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| format!("curl SHA256SUMS failed: {e}"))?;
     if !dl_sums.status.success() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(
             "Release is missing SHA256SUMS; refusing unverified binary update".to_string(),
         );
@@ -1607,7 +1637,6 @@ async fn run_self_update() -> Result<String, String> {
             && file == "box-linux-x86_64.tar.gz"
     });
     if !has_tarball_entry {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(
             "SHA256SUMS does not contain a valid checksum entry for box-linux-x86_64.tar.gz"
                 .to_string(),
@@ -1621,7 +1650,6 @@ async fn run_self_update() -> Result<String, String> {
         .await
         .map_err(|e| format!("sha256sum failed: {e}"))?;
     if !verify.status.success() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err("SHA-256 checksum verification failed; update aborted".to_string());
     }
 
@@ -1635,7 +1663,6 @@ async fn run_self_update() -> Result<String, String> {
         .await
         .map_err(|e| format!("tar extract failed: {e}"))?;
     if !unpack.status.success() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err("Failed to extract verified binary".to_string());
     }
 
@@ -1647,7 +1674,6 @@ async fn run_self_update() -> Result<String, String> {
         .output()
         .await
         .map_err(|e| format!("install failed: {e}"))?;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
     if !install.status.success() {
         return Err(String::from_utf8_lossy(&install.stderr).trim().to_string());
     }

@@ -96,6 +96,15 @@ pub fn validate_base_url(url: &str, has_api_key: bool) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("Base URL cannot be empty.".to_string());
     }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err(
+            "Base URL must not contain whitespace, control characters, or backslashes."
+                .to_string(),
+        );
+    }
     if trimmed.starts_with("https://") {
         return Ok(());
     }
@@ -103,13 +112,38 @@ pub fn validate_base_url(url: &str, has_api_key: bool) -> Result<(), String> {
         if !has_api_key {
             return Ok(());
         }
-        let host = rest
-            .split(['/', ':', '?'])
-            .next()
-            .unwrap_or("")
-            .to_lowercase();
-        let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1")
-            || rest.starts_with("[::1]");
+        let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(
+                "Refusing to send an API key over http:// URL containing userinfo ('@')."
+                    .to_string(),
+            );
+        }
+        let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+            let Some((ipv6, tail)) = after_open.split_once(']') else {
+                return Err("Invalid IPv6 host in base URL.".to_string());
+            };
+            let port = if tail.is_empty() {
+                None
+            } else if let Some(p) = tail.strip_prefix(':') {
+                Some(p)
+            } else {
+                return Err(
+                    "Refusing to send an API key over plaintext http:// to a non-localhost endpoint. Use https://."
+                        .to_string(),
+                );
+            };
+            (format!("[{ipv6}]"), port)
+        } else if let Some((h, p)) = authority.split_once(':') {
+            (h.to_ascii_lowercase(), Some(p))
+        } else {
+            (authority.to_ascii_lowercase(), None)
+        };
+        let valid_port = port_opt.is_none_or(|p| {
+            !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u16>().is_ok()
+        });
+        let is_loopback =
+            valid_port && matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
         if is_loopback {
             return Ok(());
         }
@@ -185,6 +219,12 @@ mod tests {
         assert!(validate_base_url("http://[::1]:8000/v1", true).is_ok());
         assert!(validate_base_url("http://remote.example.com/v1", false).is_ok());
         assert!(validate_base_url("http://remote.example.com/v1", true).is_err());
+        assert!(validate_base_url("http://localhost@evil.com/v1", true).is_err());
+        assert!(validate_base_url("http://[::1]@evil.com/v1", true).is_err());
+        assert!(validate_base_url("http://[::1].evil.com/v1", true).is_err());
+        assert!(validate_base_url("http://127.0.0.1\\evil.com/v1", true).is_err());
+        assert!(validate_base_url("http://localhost:99999/v1", true).is_err());
+        assert!(validate_base_url("http://localhost:8000\nX-Inject: 1", true).is_err());
         assert!(validate_base_url("ftp://example.com", false).is_err());
     }
 }

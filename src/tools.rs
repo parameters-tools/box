@@ -972,13 +972,20 @@ pub fn resolve_safe_subdir(workspace: &Path, rel: &str) -> Result<PathBuf, Strin
     Ok(p)
 }
 
-fn has_git_component(rel: &str) -> bool {
-    Path::new(rel).components().any(|c| {
+fn path_has_git_component(path: &Path) -> bool {
+    path.components().any(|c| {
         matches!(c, Component::Normal(os) if os.to_string_lossy().eq_ignore_ascii_case(".git"))
     })
 }
 
+fn has_git_component(rel: &str) -> bool {
+    path_has_git_component(Path::new(rel))
+}
+
 fn resolve_safe_path(workspace: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.contains('\0') {
+        return Err("Path must not contain NUL bytes.".to_string());
+    }
     let p = Path::new(rel);
     if p.is_absolute() {
         return Err("Absolute paths are not allowed; use a relative path.".to_string());
@@ -1322,7 +1329,14 @@ fn tool_write_dockerfile(
     }
 
     let df_path = match resolve_safe_path(workspace, "Dockerfile") {
-        Ok(p) => p,
+        Ok(p) if !path_has_git_component(&p) => p,
+        Ok(_) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Blocked write to Dockerfile".to_string(),
+                body: "Dockerfile must not resolve inside .git.".to_string(),
+            };
+        }
         Err(e) => {
             return ToolOutput {
                 ok: false,
@@ -1344,7 +1358,7 @@ fn tool_write_dockerfile(
     if let Some(di) = dockerignore {
         if !di.trim().is_empty() {
             if let Ok(di_path) = resolve_safe_path(workspace, ".dockerignore") {
-                if std::fs::write(&di_path, di).is_ok() {
+                if !path_has_git_component(&di_path) && std::fs::write(&di_path, di).is_ok() {
                     msg.push_str(" + .dockerignore");
                 }
             }
@@ -1494,7 +1508,7 @@ async fn tool_docker_test(
     // One-shot command test for CLI / batch images
     if !cmd.is_empty() || container_port.is_none() {
         let mut command = Command::new("docker");
-        command.arg("run").arg("--rm").arg(tag);
+        command.arg("run").arg("--rm").arg(tag).kill_on_drop(true);
         for arg in cmd {
             command.arg(arg);
         }
@@ -1755,9 +1769,17 @@ async fn tool_docker_remove(target_type: &str, target: &str, force: bool) -> Too
         }
     };
 
-    let mut args = match target_type {
+    let clean_type = target_type.trim().to_ascii_lowercase();
+    let mut args = match clean_type.as_str() {
         "container" => vec!["rm"],
-        _ => vec!["rmi"],
+        "image" => vec!["rmi"],
+        _ => {
+            return ToolOutput {
+                ok: false,
+                summary: format!("Invalid target_type: {target_type}"),
+                body: "Allowed target_type values: 'image' or 'container'.".to_string(),
+            };
+        }
     };
     if force {
         args.push("-f");
@@ -1906,10 +1928,12 @@ fn mask_env_entry(entry: &str) -> String {
     if is_secret && !v.is_empty() {
         return format!("{k}=***");
     }
-    // Redact embedded credentials inside URLs/URIs (e.g. postgres://user:pass@host/db)
+    // Redact embedded credentials inside URLs/URIs (including passwords containing '@').
     if let Some((scheme, rest)) = v.split_once("://") {
-        if let Some((_, host_part)) = rest.split_once('@') {
-            return format!("{k}={scheme}://***@{host_part}");
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, suffix) = rest.split_at(auth_end);
+        if let Some((_, host_part)) = authority.rsplit_once('@') {
+            return format!("{k}={scheme}://***@{host_part}{suffix}");
         }
     }
     entry.to_string()
@@ -2647,7 +2671,14 @@ fn tool_write_compose(workspace: &Path, compose_yaml: &str) -> ToolOutput {
         };
     }
     let path = match resolve_safe_path(workspace, "docker-compose.yml") {
-        Ok(p) => p,
+        Ok(p) if !path_has_git_component(&p) => p,
+        Ok(_) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Blocked write to docker-compose.yml".to_string(),
+                body: "docker-compose.yml must not resolve inside .git.".to_string(),
+            };
+        }
         Err(e) => {
             return ToolOutput {
                 ok: false,
@@ -2981,6 +3012,13 @@ fn tool_write_project_file(workspace: &Path, rel: &str, content: &str) -> ToolOu
             };
         }
     };
+    if path_has_git_component(&path) {
+        return ToolOutput {
+            ok: false,
+            summary: format!("Blocked write to {rel}"),
+            body: "Target resolves inside .git, which is not allowed.".to_string(),
+        };
+    }
 
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
@@ -4367,5 +4405,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
         assert!(out.ok);
         assert!(out.body.contains("listing capped at 120 entries"));
+    }
+
+    #[test]
+    fn masks_url_passwords_containing_at() {
+        assert_eq!(
+            mask_env_entry("DATABASE_URL=postgres://admin:p@ss@db:5432/app"),
+            "DATABASE_URL=postgres://***@db:5432/app"
+        );
+        assert_eq!(
+            mask_env_entry("SERVICE_URL=https://user:s3cr@t!@api.example.com/v1?x=a@b"),
+            "SERVICE_URL=https://***@api.example.com/v1?x=a@b"
+        );
+        assert!(resolve_safe_path(Path::new("/tmp/ws"), "ok\0evil").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_symlink_write_into_git_dir() {
+        let ws = std::env::temp_dir().join(format!("box-git-sym-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        let hook = ws.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\n# original\n").unwrap();
+        std::os::unix::fs::symlink(&hook, ws.join("innocent.sh")).unwrap();
+        std::os::unix::fs::symlink(ws.join(".git/config"), ws.join("Dockerfile")).unwrap();
+
+        let res = tool_write_project_file(&ws, "innocent.sh", "EVIL");
+        assert!(!res.ok);
+        assert!(std::fs::read_to_string(&hook).unwrap().contains("original"));
+
+        let df_res = tool_write_dockerfile(&ws, "FROM scratch\n", None);
+        assert!(!df_res.ok);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn docker_remove_rejects_unknown_target_type() {
+        let res = tool_docker_remove("volume", "my-vol", false).await;
+        assert!(!res.ok);
+        assert!(res.summary.contains("Invalid target_type"));
     }
 }
