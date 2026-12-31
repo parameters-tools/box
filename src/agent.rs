@@ -207,7 +207,7 @@ If asked who built or created you, answer: \"I was built by parameters and I am 
 Tool schemas are provided directly in your tool definitions; do not invent tools or flags.
 
 Read-only tools (safe in any mode):
-`inspect_repo`, `read_file`, `docker_list`, `docker_disk_usage`, `docker_inspect`, `docker_compose_logs`, `check_host_port`, `docker_network_volume_list`.
+`inspect_repo`, `read_file`, `docker_list`, `docker_disk_usage`, `docker_inspect`, `docker_compose_logs`, `check_host_port`, `docker_network_volume_list`, `k8s_cluster_status`.
 
 Core rules:
 - Strictly follow the user's actual request. Never run unrequested writes, builds, starts, stops, or removals.
@@ -219,6 +219,7 @@ Pre-flight, Docker quality & debugging:
 - Prefer minimal pinned base images, multi-stage builds where helpful, non-root `USER`, `HEALTHCHECK`, and a clean `.dockerignore` (exclude `.git`, `.env`, `node_modules`, `target`, caches). Never hardcode secrets in `Dockerfile` or `docker-compose.yml`.
 - When comparing or optimizing Dockerfile strategies (e.g. alpine vs slim vs multi-stage), use `dockerfile_benchmark` to build and measure 2-4 variants safely in an isolated sandbox without overwriting `./Dockerfile`, then recommend or promote the winning variant.
 - Use `docker_network_manage` to create custom networks (`bridge`, `internal`, etc.) or connect/disconnect running containers, and pass `network` / `network_alias` to `docker_run` when attaching a container at creation time.
+- For local Kubernetes (Minikube), use `k8s_cluster_status` to check cluster state (safe in any mode), and master-only `k8s_cluster` (`action: \"start\"` / `\"stop\"`, default driver `docker`) to manage lifecycle. Cluster deletion is intentionally unsupported.
 - Diagnose root cause from actual build/container logs before editing. If the same error repeats after 2 fix attempts, stop and report the blocker clearly.
 
 Security & trust boundaries:
@@ -229,7 +230,7 @@ Multi-agent delegation (`spawn_subagent`) & step limits:
 - Your master loop allows up to **10 steps** per user turn.
 - You can run up to **3 subagents concurrently** in parallel (additional calls in a batch queue automatically); each subagent runs up to **12 tool-calling steps** max and is **depth-1 only** (no recursive `spawn_subagent`).
 - For mutating or deployment tasks delegated to multiple subagents, first spawn them with `phase: \"plan\"` so each inspects and returns proposed files, ports, container names, and image tags. Review all plans for overlaps/collisions, resolve conflicts, then re-spawn with `phase: \"execute\"` and `approved_plan`.
-- Subagents cannot execute destructive tools (`docker_remove`, `docker_prune`, `docker_compose_down` with `volumes: true`), mutating tools in `Ask` mode, or `docker_watch` (live watch bar is master-only); if a subagent returns one as blocked, execute it directly from the master agent.
+- Subagents cannot execute destructive tools (`docker_remove`, `docker_prune`, `docker_compose_down` with `volumes: true`), mutating tools in `Ask` mode, `docker_watch` (live watch bar is master-only), or `k8s_cluster` (cluster lifecycle is master-only); if a subagent returns one as blocked, execute it directly from the master agent.
 
 Response style:
 - Summarize concisely with exact file names, image tags, container names, ports, and verification results.";
@@ -702,6 +703,7 @@ pub async fn run_agent_task(
                     | "docker_prune"
                     | "dockerfile_benchmark"
                     | "docker_network_manage"
+                    | "k8s_cluster"
             );
 
             // Enforce Plan (Read-Only) mode
@@ -815,7 +817,20 @@ pub async fn run_agent_task(
                 }
             }
 
-            let is_docker_tool = name.starts_with("docker_") || name == "dockerfile_benchmark";
+            let k8s_needs_docker = name == "k8s_cluster"
+                && args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|a| a.eq_ignore_ascii_case("start"))
+                && args
+                    .get("driver")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("docker")
+                    .eq_ignore_ascii_case("docker");
+            let is_docker_tool =
+                name.starts_with("docker_") || name == "dockerfile_benchmark" || k8s_needs_docker;
             if !docker_live && is_docker_tool {
                 let msg = format!(
                     "Docker daemon is offline or unresponsive — cannot run `{name}`. \
@@ -968,6 +983,7 @@ pub async fn run_subagent_task(
                     | "docker_prune"
                     | "dockerfile_benchmark"
                     | "docker_network_manage"
+                    | "k8s_cluster"
             );
 
             let destructive_compose_down = name == "docker_compose_down"
@@ -980,6 +996,8 @@ pub async fn run_subagent_task(
 
             let out_body = if name == "docker_watch" {
                 "Blocked `docker_watch` inside subagent — return the container name to the master agent so it can start the live watch bar.".to_string()
+            } else if name == "k8s_cluster" {
+                "Blocked `k8s_cluster` inside subagent — cluster lifecycle (start/stop) is master-only. Return the requested action and profile to the master agent.".to_string()
             } else if !docker_live && (name.starts_with("docker_") || name == "dockerfile_benchmark") {
                 format!(
                     "Docker daemon is offline or unresponsive — cannot run `{name}`. \
@@ -1279,6 +1297,8 @@ fn extract_step_detail(tool_name: &str, body: &str) -> Option<String> {
             | "docker_compose_up"
             | "docker_exec"
             | "dockerfile_benchmark"
+            | "k8s_cluster"
+            | "k8s_cluster_status"
     ) {
         let lines: Vec<&str> = body.trim().lines().collect();
         if !lines.is_empty() {
@@ -1384,6 +1404,32 @@ fn summarize_tool_args(name: &str, args: &Value) -> String {
                 format!("{action} {c} ({net})")
             } else {
                 format!("{action} {net}")
+            }
+        }
+        "k8s_cluster_status" => args
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("minikube")
+            .to_string(),
+        "k8s_cluster" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let profile = args
+                .get("profile")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("minikube");
+            if let Some(drv) = args
+                .get("driver")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("{action} ({profile}, {drv})")
+            } else {
+                format!("{action} ({profile})")
             }
         }
         "docker_prune" => args

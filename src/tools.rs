@@ -78,6 +78,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "docker_compose_logs",
     "check_host_port",
     "docker_network_volume_list",
+    "k8s_cluster_status",
 ];
 
 /// JSON schemas for BOX's focused deployment tools (Ollama / OpenAI tool-calling format).
@@ -623,6 +624,58 @@ fn build_tool_definitions_for(include_subagent: bool, read_only_only: bool) -> V
                     "required": ["variants"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "k8s_cluster_status",
+                "description": "Check local Kubernetes (Minikube) cluster status (`minikube status -p <profile> -o json`). Read-only and safe in Plan mode.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "profile": {
+                            "type": "string",
+                            "description": "Optional Minikube profile name (default 'minikube')."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "k8s_cluster",
+                "description": "Start or stop a local Kubernetes cluster via Minikube (`minikube start|stop`). Master-only; use `k8s_cluster_status` for read-only checks. Does not delete clusters.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["start", "stop"],
+                            "description": "Cluster lifecycle action: 'start' or 'stop'."
+                        },
+                        "profile": {
+                            "type": "string",
+                            "description": "Optional Minikube profile name (default 'minikube')."
+                        },
+                        "driver": {
+                            "type": "string",
+                            "enum": ["docker", "kvm2", "qemu2", "podman"],
+                            "description": "Minikube driver for action='start' (default 'docker')."
+                        },
+                        "cpus": {
+                            "type": "integer",
+                            "description": "Optional CPU count for action='start' (1-8)."
+                        },
+                        "memory_mb": {
+                            "type": "integer",
+                            "description": "Optional memory in MB for action='start' (1800-8192)."
+                        }
+                    },
+                    "required": ["action"]
+                }
+            }
         }
     ])
     .as_array()
@@ -670,14 +723,14 @@ fn build_tool_definitions_for(include_subagent: bool, read_only_only: bool) -> V
         }));
     }
 
-    // Subagents cannot spawn nested subagents or attach to the UI's live watch bar.
+    // Subagents cannot spawn nested subagents, attach to the live watch bar, or mutate k8s cluster lifecycle.
     if !include_subagent {
         list.retain(|item| {
             let name = item
                 .pointer("/function/name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            name != "docker_watch"
+            name != "docker_watch" && name != "k8s_cluster"
         });
     }
 
@@ -955,6 +1008,46 @@ pub async fn execute_tool(workspace: &Path, name: &str, args: &Value) -> ToolOut
                 .unwrap_or(true);
             tool_dockerfile_benchmark(workspace, &variants, container_port, health_path, no_cache)
                 .await
+        }
+        "k8s_cluster_status" => {
+            let profile = args.get("profile").and_then(|v| v.as_str());
+            tool_k8s_cluster_status(profile).await
+        }
+        "k8s_cluster" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let profile = args.get("profile").and_then(|v| v.as_str());
+            let driver = args.get("driver").and_then(|v| v.as_str());
+            let cpus = match args.get("cpus") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if (1..=K8S_MAX_CPUS as u64).contains(&n) => Some(n as u32),
+                    _ => {
+                        return ToolOutput {
+                            ok: false,
+                            summary: "Invalid cpus value".to_string(),
+                            body: format!("`cpus` must be an integer between 1 and {K8S_MAX_CPUS}."),
+                        };
+                    }
+                },
+            };
+            let memory_mb = match args.get("memory_mb") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if (K8S_MIN_MEMORY_MB as u64..=K8S_MAX_MEMORY_MB as u64).contains(&n) => {
+                        Some(n as u32)
+                    }
+                    _ => {
+                        return ToolOutput {
+                            ok: false,
+                            summary: "Invalid memory_mb value".to_string(),
+                            body: format!(
+                                "`memory_mb` must be an integer between {K8S_MIN_MEMORY_MB} and {K8S_MAX_MEMORY_MB}."
+                            ),
+                        };
+                    }
+                },
+            };
+            tool_k8s_cluster(action, profile, driver, cpus, memory_mb).await
         }
         _ => ToolOutput {
             ok: false,
@@ -3906,6 +3999,360 @@ async fn tool_dockerfile_benchmark(
     }
 }
 
+const K8S_DEFAULT_PROFILE: &str = "minikube";
+const K8S_MAX_CPUS: u32 = 8;
+const K8S_MIN_MEMORY_MB: u32 = 1800;
+const K8S_MAX_MEMORY_MB: u32 = 8192;
+const K8S_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+const K8S_START_TIMEOUT: Duration = Duration::from_secs(240);
+const K8S_STOP_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(Debug, Clone)]
+struct MinikubeStatus {
+    running: bool,
+    summary: String,
+    detail: String,
+}
+
+fn strip_ansi_basic(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_minikube_status_output(profile: &str, stdout: &str, stderr: &str) -> MinikubeStatus {
+    // Format 1: single status JSON object (running or stopped profile)
+    if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
+        if val.get("Host").is_some() || val.get("APIServer").is_some() {
+            let name = val.get("Name").and_then(|v| v.as_str()).unwrap_or(profile);
+            let host = val.get("Host").and_then(|v| v.as_str()).unwrap_or("Unknown");
+            let kubelet = val
+                .get("Kubelet")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown");
+            let api = val
+                .get("APIServer")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown");
+            let kubecfg = val
+                .get("Kubeconfig")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown");
+            let running = host.eq_ignore_ascii_case("Running")
+                && kubelet.eq_ignore_ascii_case("Running")
+                && api.eq_ignore_ascii_case("Running");
+            let summary = if running {
+                format!("Cluster {name} is Running")
+            } else {
+                format!("Cluster {name} is {host} (api: {api})")
+            };
+            let detail = format!(
+                "Profile: {name}\nHost: {host}\nKubelet: {kubelet}\nAPIServer: {api}\nKubeconfig: {kubecfg}"
+            );
+            return MinikubeStatus {
+                running,
+                summary,
+                detail,
+            };
+        }
+    }
+
+    // Format 2: NDJSON CloudEvents emitted by minikube for missing/error profiles (e.g. exit 85)
+    let mut messages = Vec::new();
+    for line in stdout.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<Value>(t) {
+            if let Some(msg) = ev.pointer("/data/message").and_then(|v| v.as_str()) {
+                messages.push(msg.trim().to_string());
+            }
+        }
+    }
+    if !messages.is_empty() {
+        let joined = messages.join("\n");
+        let missing = joined.to_lowercase().contains("not found");
+        return MinikubeStatus {
+            running: false,
+            summary: if missing {
+                format!("Cluster profile '{profile}' not found")
+            } else {
+                format!("Cluster {profile} status reported")
+            },
+            detail: joined,
+        };
+    }
+
+    let combined = strip_ansi_basic(&format!("{stdout}\n{stderr}"))
+        .trim()
+        .to_string();
+    MinikubeStatus {
+        running: false,
+        summary: format!("Cluster {profile} is not running"),
+        detail: if combined.is_empty() {
+            "No status output returned by minikube.".to_string()
+        } else {
+            combined
+        },
+    }
+}
+
+fn compress_minikube_output(ok: bool, combined: &str) -> String {
+    let cleaned = strip_ansi_basic(combined);
+    let lines: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if ok {
+        let keep = lines.len().saturating_sub(12);
+        lines[keep..].join("\n")
+    } else {
+        let keep = lines.len().saturating_sub(25);
+        lines[keep..].join("\n")
+    }
+}
+
+fn resolve_k8s_profile(profile: Option<&str>) -> Result<&str, String> {
+    let raw = profile
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(K8S_DEFAULT_PROFILE);
+    validate_docker_name(raw, "minikube profile")
+}
+
+async fn query_minikube_status(profile: &str) -> Result<MinikubeStatus, String> {
+    let mut cmd = Command::new("minikube");
+    cmd.args(["status", "-p", profile, "-o", "json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    match tokio::time::timeout(K8S_STATUS_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Ok(parse_minikube_status_output(profile, &stdout, &stderr))
+        }
+        Ok(Err(e)) => Err(format!("Failed to invoke minikube: {e}")),
+        Err(_) => Err(format!(
+            "minikube status timed out after {}s.",
+            K8S_STATUS_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+async fn tool_k8s_cluster_status(profile: Option<&str>) -> ToolOutput {
+    let profile = match resolve_k8s_profile(profile) {
+        Ok(p) => p,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Invalid minikube profile".to_string(),
+                body: e,
+            };
+        }
+    };
+    match query_minikube_status(profile).await {
+        Ok(st) => ToolOutput {
+            ok: true,
+            summary: st.summary,
+            body: st.detail,
+        },
+        Err(e) => ToolOutput {
+            ok: false,
+            summary: format!("Failed to check cluster {profile}"),
+            body: e,
+        },
+    }
+}
+
+async fn tool_k8s_cluster(
+    action: &str,
+    profile: Option<&str>,
+    driver: Option<&str>,
+    cpus: Option<u32>,
+    memory_mb: Option<u32>,
+) -> ToolOutput {
+    let act = action.trim().to_ascii_lowercase();
+    let profile = match resolve_k8s_profile(profile) {
+        Ok(p) => p,
+        Err(e) => {
+            return ToolOutput {
+                ok: false,
+                summary: "Invalid minikube profile".to_string(),
+                body: e,
+            };
+        }
+    };
+
+    match act.as_str() {
+        "start" => {
+            let drv = driver
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("docker");
+            if !matches!(drv, "docker" | "kvm2" | "qemu2" | "podman") {
+                return ToolOutput {
+                    ok: false,
+                    summary: format!("Unsupported minikube driver: {drv}"),
+                    body: "Allowed drivers: docker, kvm2, qemu2, podman.".to_string(),
+                };
+            }
+            if let Some(c) = cpus {
+                if !(1..=K8S_MAX_CPUS).contains(&c) {
+                    return ToolOutput {
+                        ok: false,
+                        summary: format!("Invalid cpus: {c}"),
+                        body: format!("`cpus` must be between 1 and {K8S_MAX_CPUS}."),
+                    };
+                }
+            }
+            if let Some(mem) = memory_mb {
+                if !(K8S_MIN_MEMORY_MB..=K8S_MAX_MEMORY_MB).contains(&mem) {
+                    return ToolOutput {
+                        ok: false,
+                        summary: format!("Invalid memory_mb: {mem}"),
+                        body: format!(
+                            "`memory_mb` must be between {K8S_MIN_MEMORY_MB} and {K8S_MAX_MEMORY_MB}."
+                        ),
+                    };
+                }
+            }
+
+            // Fast idempotency check: skip slow `minikube start` if already running.
+            if let Ok(st) = query_minikube_status(profile).await {
+                if st.running {
+                    return ToolOutput {
+                        ok: true,
+                        summary: format!("Cluster {profile} is already running"),
+                        body: st.detail,
+                    };
+                }
+            }
+
+            let mut cmd = Command::new("minikube");
+            cmd.args(["start", "-p", profile, "--driver", drv]);
+            if let Some(c) = cpus {
+                cmd.arg(format!("--cpus={c}"));
+            }
+            if let Some(mem) = memory_mb {
+                cmd.arg(format!("--memory={mem}mb"));
+            }
+            cmd.stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            match tokio::time::timeout(K8S_START_TIMEOUT, cmd.output()).await {
+                Ok(Ok(out)) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let combined = format!("{stdout}\n{stderr}");
+                    if out.status.success() {
+                        let snippet = compress_minikube_output(true, &combined);
+                        let status_block = query_minikube_status(profile)
+                            .await
+                            .map(|st| st.detail)
+                            .unwrap_or_default();
+                        let body = if status_block.is_empty() {
+                            snippet
+                        } else if snippet.is_empty() {
+                            status_block
+                        } else {
+                            format!("{status_block}\n\n{snippet}")
+                        };
+                        ToolOutput {
+                            ok: true,
+                            summary: format!("Started cluster {profile} (driver: {drv})"),
+                            body,
+                        }
+                    } else {
+                        ToolOutput {
+                            ok: false,
+                            summary: format!("minikube start failed for {profile} ({})", out.status),
+                            body: compress_minikube_output(false, &combined),
+                        }
+                    }
+                }
+                Ok(Err(e)) => ToolOutput {
+                    ok: false,
+                    summary: format!("Failed to run minikube start for {profile}"),
+                    body: e.to_string(),
+                },
+                Err(_) => ToolOutput {
+                    ok: false,
+                    summary: format!(
+                        "minikube start for {profile} timed out after {}s",
+                        K8S_START_TIMEOUT.as_secs()
+                    ),
+                    body: "Cluster startup exceeded timeout; run `k8s_cluster_status` to check partial state."
+                        .to_string(),
+                },
+            }
+        }
+        "stop" => {
+            let mut cmd = Command::new("minikube");
+            cmd.args(["stop", "-p", profile])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            match tokio::time::timeout(K8S_STOP_TIMEOUT, cmd.output()).await {
+                Ok(Ok(out)) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let combined = format!("{stdout}\n{stderr}");
+                    if out.status.success() {
+                        ToolOutput {
+                            ok: true,
+                            summary: format!("Stopped cluster {profile}"),
+                            body: compress_minikube_output(true, &combined),
+                        }
+                    } else {
+                        ToolOutput {
+                            ok: false,
+                            summary: format!("minikube stop failed for {profile} ({})", out.status),
+                            body: compress_minikube_output(false, &combined),
+                        }
+                    }
+                }
+                Ok(Err(e)) => ToolOutput {
+                    ok: false,
+                    summary: format!("Failed to run minikube stop for {profile}"),
+                    body: e.to_string(),
+                },
+                Err(_) => ToolOutput {
+                    ok: false,
+                    summary: format!(
+                        "minikube stop for {profile} timed out after {}s",
+                        K8S_STOP_TIMEOUT.as_secs()
+                    ),
+                    body: "Cluster stop exceeded timeout.".to_string(),
+                },
+            }
+        }
+        _ => ToolOutput {
+            ok: false,
+            summary: format!("Unknown k8s_cluster action: {action}"),
+            body: "Use action='start' or 'stop' (or `k8s_cluster_status` for read-only checks)."
+                .to_string(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3919,16 +4366,22 @@ mod tests {
     }
 
     #[test]
-    fn tool_definitions_has_twentyfour_tools() {
+    fn tool_definitions_has_twentysix_tools() {
         let defs = tool_definitions();
         let arr = defs.as_array().unwrap();
-        assert_eq!(arr.len(), 24);
+        assert_eq!(arr.len(), 26);
         assert!(arr
             .iter()
             .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("dockerfile_benchmark")));
         assert!(arr
             .iter()
             .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("docker_network_manage")));
+        assert!(arr
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("k8s_cluster_status")));
+        assert!(arr
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("k8s_cluster")));
         let run_tool = arr
             .iter()
             .find(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("docker_run"))
@@ -3945,17 +4398,28 @@ mod tests {
         assert!(props.get("approved_plan").is_some());
         let sub = tool_definitions_filtered(false);
         let sub_arr = sub.as_array().unwrap();
-        assert_eq!(sub_arr.len(), 22);
+        assert_eq!(sub_arr.len(), 23);
         assert!(!sub_arr
             .iter()
             .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("docker_watch")));
-        // Confirm mutating network tool is excluded in read-only mode
+        assert!(!sub_arr
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("k8s_cluster")));
+        assert!(sub_arr
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("k8s_cluster_status")));
+        // Confirm mutating tools are excluded in read-only mode, while k8s_cluster_status is kept
         let ro = tool_definitions_for(true, true);
-        assert!(!ro
-            .as_array()
-            .unwrap()
+        let ro_arr = ro.as_array().unwrap();
+        assert!(!ro_arr
             .iter()
             .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("docker_network_manage")));
+        assert!(!ro_arr
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("k8s_cluster")));
+        assert!(ro_arr
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("k8s_cluster_status")));
     }
 
     #[test]
@@ -4022,7 +4486,7 @@ mod tests {
     fn mode_aware_tool_filtering_cuts_schema_count() {
         let ro_master = tool_definitions_for(true, true);
         let ro_master_arr = ro_master.as_array().unwrap();
-        assert_eq!(ro_master_arr.len(), 9);
+        assert_eq!(ro_master_arr.len(), 10);
         assert!(ro_master_arr
             .iter()
             .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("spawn_subagent")));
@@ -4031,7 +4495,7 @@ mod tests {
             .any(|t| t.pointer("/function/name").and_then(|n| n.as_str()) == Some("docker_build")));
 
         let ro_sub = tool_definitions_for(false, true);
-        assert_eq!(ro_sub.as_array().unwrap().len(), 8);
+        assert_eq!(ro_sub.as_array().unwrap().len(), 9);
     }
 
     #[test]
@@ -4387,10 +4851,10 @@ mod tests {
         assert!(std::ptr::eq(a, b));
         let ro = tool_definitions_cached(true, true);
         assert!(!std::ptr::eq(a, ro));
-        assert_eq!(a.as_array().unwrap().len(), 24);
-        assert_eq!(ro.as_array().unwrap().len(), 9);
-        assert_eq!(tool_definitions_cached(false, false).as_array().unwrap().len(), 22);
-        assert_eq!(tool_definitions_cached(false, true).as_array().unwrap().len(), 8);
+        assert_eq!(a.as_array().unwrap().len(), 26);
+        assert_eq!(ro.as_array().unwrap().len(), 10);
+        assert_eq!(tool_definitions_cached(false, false).as_array().unwrap().len(), 23);
+        assert_eq!(tool_definitions_cached(false, true).as_array().unwrap().len(), 9);
     }
 
     #[test]
@@ -4446,5 +4910,74 @@ mod tests {
         let res = tool_docker_remove("volume", "my-vol", false).await;
         assert!(!res.ok);
         assert!(res.summary.contains("Invalid target_type"));
+    }
+
+    #[test]
+    fn parses_minikube_status_running_stopped_and_missing() {
+        let running = r#"{"Name":"minikube","Host":"Running","Kubelet":"Running","APIServer":"Running","Kubeconfig":"Configured","Worker":false}"#;
+        let s1 = parse_minikube_status_output("minikube", running, "");
+        assert!(s1.running);
+        assert!(s1.summary.contains("Running"));
+        assert!(s1.detail.contains("APIServer: Running"));
+
+        let stopped = r#"{"Name":"minikube","Host":"Stopped","Kubelet":"Stopped","APIServer":"Stopped","Kubeconfig":"Stopped","Worker":false}"#;
+        let s2 = parse_minikube_status_output("minikube", stopped, "");
+        assert!(!s2.running);
+        assert!(s2.summary.contains("Stopped"));
+
+        let missing = "{\"specversion\":\"1.0\",\"type\":\"io.k8s.sigs.minikube.info\",\"data\":{\"message\":\"Profile \\\"demo\\\" not found.\"}}\n{\"specversion\":\"1.0\",\"type\":\"io.k8s.sigs.minikube.info\",\"data\":{\"message\":\"To start a cluster, run: minikube start -p demo\"}}";
+        let s3 = parse_minikube_status_output("demo", missing, "");
+        assert!(!s3.running);
+        assert!(s3.summary.contains("not found"));
+        assert!(s3.detail.contains("minikube start -p demo"));
+    }
+
+    #[test]
+    fn compresses_minikube_and_strips_ansi() {
+        let raw = "\x1b[32mOK\x1b[0m line 1\n\nline 2\n";
+        let out = compress_minikube_output(true, raw);
+        assert!(!out.contains('\x1b'));
+        assert_eq!(out, "OK line 1\nline 2");
+    }
+
+    #[tokio::test]
+    async fn k8s_cluster_rejects_invalid_inputs() {
+        assert!(!tool_k8s_cluster("delete", None, None, None, None).await.ok);
+        assert!(!tool_k8s_cluster("start", Some("-bad"), None, None, None).await.ok);
+        assert!(!tool_k8s_cluster("start", None, Some("none"), None, None).await.ok);
+        assert!(!tool_k8s_cluster("start", None, None, Some(0), None).await.ok);
+        assert!(!tool_k8s_cluster("start", None, None, Some(64), None).await.ok);
+        assert!(!tool_k8s_cluster("start", None, None, None, Some(512)).await.ok);
+        assert!(!tool_k8s_cluster("start", None, None, None, Some(65536)).await.ok);
+        assert!(!tool_k8s_cluster_status(Some("../evil")).await.ok);
+
+        let bad_exec = execute_tool(
+            Path::new("."),
+            "k8s_cluster",
+            &json!({"action": "start", "cpus": 99}),
+        )
+        .await;
+        assert!(!bad_exec.ok);
+        let bad_mem = execute_tool(
+            Path::new("."),
+            "k8s_cluster",
+            &json!({"action": "start", "memory_mb": 100}),
+        )
+        .await;
+        assert!(!bad_mem.ok);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_k8s_cluster_status_smoke() {
+        let existing = tool_k8s_cluster_status(Some("minikube")).await;
+        println!("EXISTING: {} | {}", existing.summary, existing.body);
+        assert!(existing.ok);
+        assert!(existing.body.contains("Profile: minikube"));
+
+        let missing = tool_k8s_cluster_status(Some("box-nonexistent-check")).await;
+        println!("MISSING: {} | {}", missing.summary, missing.body);
+        assert!(missing.ok);
+        assert!(missing.summary.contains("not found"));
     }
 }
