@@ -4353,6 +4353,111 @@ async fn tool_k8s_cluster(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct K8sProfileSummary {
+    pub name: String,
+    pub status: String,
+    pub driver: String,
+    pub cpus: u64,
+    pub memory_mb: u64,
+    pub k8s_version: String,
+}
+
+fn parse_minikube_profile_list_json(raw: &str) -> Vec<K8sProfileSummary> {
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("valid").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let name = item.get("Name").and_then(|v| v.as_str())?.to_string();
+            let status = item
+                .get("Status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown")
+                .to_string();
+            let driver = item
+                .pointer("/Config/Driver")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_string();
+            let cpus = item
+                .pointer("/Config/CPUs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let memory_mb = item
+                .pointer("/Config/Memory")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let k8s_version = item
+                .pointer("/Config/KubernetesConfig/KubernetesVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_string();
+            Some(K8sProfileSummary {
+                name,
+                status,
+                driver,
+                cpus,
+                memory_mb,
+                k8s_version,
+            })
+        })
+        .collect()
+}
+
+pub async fn list_k8s_profiles_snapshot() -> Result<Vec<K8sProfileSummary>, String> {
+    let mut cmd = Command::new("minikube");
+    cmd.args(["profile", "list", "-o", "json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+        Ok(Ok(out)) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let profiles = parse_minikube_profile_list_json(&stdout);
+            if profiles.is_empty() && !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let low = format!("{stdout}\n{stderr}").to_lowercase();
+                if low.contains("no minikube profile was found") || low.contains("not found") {
+                    return Ok(Vec::new());
+                }
+                return Err(strip_ansi_basic(&stderr).trim().to_string());
+            }
+            Ok(profiles)
+        }
+        Ok(Err(e)) => Err(format!("minikube unavailable: {e}")),
+        Err(_) => Err("minikube profile list timed out (8s)".to_string()),
+    }
+}
+
+/// Fast background K8s pill probe: returns `Some("running")`, `Some("stopped")`, or `None`.
+pub async fn check_k8s_status_quick() -> Option<String> {
+    let profiles = list_k8s_profiles_snapshot().await.ok()?;
+    if profiles.is_empty() {
+        return None;
+    }
+    if profiles
+        .iter()
+        .any(|p| p.status.eq_ignore_ascii_case("Running"))
+    {
+        Some("running".to_string())
+    } else {
+        Some("stopped".to_string())
+    }
+}
+
+pub async fn k8s_cluster_action_quick(action: &str, profile: &str) -> Result<String, String> {
+    let out = tool_k8s_cluster(action, Some(profile), None, None, None).await;
+    if out.ok {
+        Ok(out.summary)
+    } else {
+        Err(out.summary)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4979,5 +5084,21 @@ mod tests {
         println!("MISSING: {} | {}", missing.summary, missing.body);
         assert!(missing.ok);
         assert!(missing.summary.contains("not found"));
+    }
+
+    #[test]
+    fn parses_minikube_profile_list_json_output() {
+        let sample = r#"{"invalid":[],"valid":[{"Name":"minikube","Status":"Stopped","Config":{"Memory":3072,"CPUs":2,"Driver":"docker","KubernetesConfig":{"KubernetesVersion":"v1.37.0"}}},{"Name":"dev","Status":"Running","Config":{"Memory":4096,"CPUs":4,"Driver":"kvm2","KubernetesConfig":{"KubernetesVersion":"v1.36.2"}}}]}"#;
+        let profiles = parse_minikube_profile_list_json(sample);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].name, "minikube");
+        assert_eq!(profiles[0].status, "Stopped");
+        assert_eq!(profiles[0].driver, "docker");
+        assert_eq!(profiles[0].cpus, 2);
+        assert_eq!(profiles[0].memory_mb, 3072);
+        assert_eq!(profiles[0].k8s_version, "v1.37.0");
+        assert_eq!(profiles[1].name, "dev");
+        assert_eq!(profiles[1].status, "Running");
+        assert!(parse_minikube_profile_list_json("not json").is_empty());
     }
 }

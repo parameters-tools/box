@@ -84,6 +84,10 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_docker_check = std::time::Instant::now();
     let docker_check_inflight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut last_k8s_check = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(14))
+        .unwrap_or_else(std::time::Instant::now);
+    let k8s_check_inflight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut needs_redraw = true;
 
     loop {
@@ -113,6 +117,35 @@ async fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Resul
                     if due {
                         app.refresh_containers_modal();
                     }
+                }
+                if let Some(m) = &app.k8s_modal {
+                    let due = !m.loading
+                        && m.busy_profile.is_none()
+                        && m.last_refreshed
+                            .map(|t| t.elapsed() >= Duration::from_secs(5))
+                            .unwrap_or(false);
+                    if due {
+                        app.refresh_k8s_modal();
+                    }
+                }
+                if last_k8s_check.elapsed() >= Duration::from_secs(15)
+                    && k8s_check_inflight
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        )
+                        .is_ok()
+                {
+                    last_k8s_check = std::time::Instant::now();
+                    let tx = app.event_tx.clone();
+                    let flag = k8s_check_inflight.clone();
+                    tokio::spawn(async move {
+                        let st = crate::tools::check_k8s_status_quick().await;
+                        flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let _ = tx.send(crate::agent::AgentUpdate::K8sStatus(st));
+                    });
                 }
                 if last_docker_check.elapsed() >= Duration::from_secs(10)
                     && docker_check_inflight
@@ -190,6 +223,11 @@ fn handle_key(app: &mut App, key: KeyEvent) {
 
     if app.containers_modal.is_some() {
         handle_containers_key(app, key);
+        return;
+    }
+
+    if app.k8s_modal.is_some() {
+        handle_k8s_key(app, key);
         return;
     }
 
@@ -335,7 +373,15 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Left => app.move_left(),
         KeyCode::Right => app.move_right(),
         KeyCode::Home => app.move_home(),
-        KeyCode::End => app.move_end(),
+        KeyCode::End => {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                || (app.scroll_from_bottom > 0 && app.cursor == app.input.len())
+            {
+                app.scroll_from_bottom = 0;
+            } else {
+                app.move_end();
+            }
+        }
         KeyCode::Backspace => app.backspace(),
         KeyCode::Delete => app.delete(),
         KeyCode::Char(c) => {
@@ -525,6 +571,69 @@ fn handle_containers_key(app: &mut App, key: KeyEvent) {
     }
 
     app.containers_modal = Some(modal);
+}
+
+fn handle_k8s_key(app: &mut App, key: KeyEvent) {
+    let Some(mut modal) = app.k8s_modal.take() else {
+        return;
+    };
+
+    let count = modal.items.len();
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            return;
+        }
+        KeyCode::Up => {
+            if count > 0 {
+                modal.selected = if modal.selected == 0 {
+                    count - 1
+                } else {
+                    modal.selected - 1
+                };
+            }
+        }
+        KeyCode::Down => {
+            if count > 0 {
+                modal.selected = (modal.selected + 1) % count;
+            }
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            app.k8s_modal = Some(modal);
+            app.refresh_k8s_modal();
+            return;
+        }
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            if modal.busy_profile.is_some() {
+                app.show_toast("A cluster operation is already in progress", false);
+            } else if let Some(item) = modal.selected_item() {
+                let name = item.name.clone();
+                if item.status.eq_ignore_ascii_case("Running") {
+                    app.show_toast(format!("{name} is already running"), false);
+                } else {
+                    app.k8s_modal = Some(modal);
+                    app.k8s_action_from_modal("start", name);
+                    return;
+                }
+            }
+        }
+        KeyCode::Char('x') | KeyCode::Char('X') => {
+            if modal.busy_profile.is_some() {
+                app.show_toast("A cluster operation is already in progress", false);
+            } else if let Some(item) = modal.selected_item() {
+                let name = item.name.clone();
+                if item.status.eq_ignore_ascii_case("Running") {
+                    app.k8s_modal = Some(modal);
+                    app.k8s_action_from_modal("stop", name);
+                    return;
+                } else {
+                    app.show_toast(format!("{name} is not running"), false);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    app.k8s_modal = Some(modal);
 }
 
 fn handle_confirm_key(app: &mut App, key: KeyEvent) {

@@ -42,6 +42,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Open live container dashboard (Ctrl+P)",
     },
     SlashCommand {
+        name: "/k8s",
+        usage: "/k8s",
+        description: "Open Minikube cluster dashboard",
+    },
+    SlashCommand {
         name: "/watch",
         usage: "/watch <container>",
         description: "Continuously monitor a container & auto-alert on crash",

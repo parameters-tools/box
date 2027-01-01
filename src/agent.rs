@@ -16,7 +16,7 @@ pub struct TokenUsage {
 use crate::app::PermissionMode;
 use crate::config::{SavedConfig, load_saved_config};
 use crate::tools::{
-    ContainerSummary, WatchSnapshot, check_docker_daemon_async, execute_tool,
+    ContainerSummary, K8sProfileSummary, WatchSnapshot, check_docker_daemon_async, execute_tool,
     is_docker_daemon_error, resolve_safe_subdir, tool_definitions_cached,
 };
 
@@ -183,6 +183,8 @@ pub enum AgentUpdate {
         title: String,
         body: String,
     },
+    K8sStatus(Option<String>),
+    K8sProfilesLoaded(Result<Vec<K8sProfileSummary>, String>),
     Toast {
         message: String,
         is_error: bool,

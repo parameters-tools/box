@@ -12,8 +12,10 @@ use crate::commands::matching_commands;
 use crate::config::{ALL_PRESETS, ProviderPreset, SavedConfig, save_config};
 use crate::sessions::{SessionData, list_sessions, new_session_id, now_epoch_secs, save_session};
 use crate::tools::{
-    ContainerSummary, WatchSnapshot, check_docker_daemon, execute_tool, fetch_container_logs,
-    inspect_container_quick, list_containers_snapshot, probe_container_watch, stop_container_quick,
+    ContainerSummary, K8sProfileSummary, WatchSnapshot, check_docker_daemon, execute_tool,
+    fetch_container_logs, inspect_container_quick, k8s_cluster_action_quick,
+    list_containers_snapshot, list_k8s_profiles_snapshot, probe_container_watch,
+    stop_container_quick,
 };
 
 pub const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -153,6 +155,37 @@ impl ContainersModalState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct K8sModalState {
+    pub items: Vec<K8sProfileSummary>,
+    pub selected: usize,
+    pub loading: bool,
+    pub busy_profile: Option<String>,
+    pub error: Option<String>,
+    pub last_refreshed: Option<Instant>,
+}
+
+impl K8sModalState {
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            selected: 0,
+            loading: true,
+            busy_profile: None,
+            error: None,
+            last_refreshed: None,
+        }
+    }
+
+    pub fn selected_item(&self) -> Option<&K8sProfileSummary> {
+        if self.items.is_empty() {
+            None
+        } else {
+            self.items.get(self.selected.min(self.items.len() - 1))
+        }
+    }
+}
+
 pub struct WatchState {
     pub container: String,
     pub snapshot: Option<WatchSnapshot>,
@@ -218,6 +251,7 @@ pub struct App {
 
     pub workspace: PathBuf,
     pub docker_ok: bool,
+    pub k8s_status: Option<String>,
     pub agent_config: AgentConfig,
     pub permission_mode: PermissionMode,
 
@@ -235,6 +269,7 @@ pub struct App {
     pub show_step_logs: bool,
     pub setup_wizard: Option<SetupWizardState>,
     pub containers_modal: Option<ContainersModalState>,
+    pub k8s_modal: Option<K8sModalState>,
     pub watch_state: Option<WatchState>,
     pub toast: Option<ToastState>,
 
@@ -285,6 +320,7 @@ impl App {
             scroll_from_bottom: 0,
             workspace,
             docker_ok,
+            k8s_status: None,
             agent_config,
             permission_mode: PermissionMode::Auto,
             session_id: new_session_id(),
@@ -301,6 +337,7 @@ impl App {
             show_step_logs: false,
             setup_wizard: None,
             containers_modal: None,
+            k8s_modal: None,
             watch_state: None,
             toast: None,
             is_busy: false,
@@ -683,6 +720,9 @@ impl App {
             "/ps" => {
                 self.open_containers_modal();
             }
+            "/k8s" => {
+                self.open_k8s_modal();
+            }
             "/watch" => {
                 if arg.is_empty() {
                     self.push_feed(
@@ -993,6 +1033,53 @@ impl App {
             }
             let res = list_containers_snapshot().await;
             let _ = tx.send(AgentUpdate::ContainersLoaded(res));
+        });
+    }
+
+    pub fn open_k8s_modal(&mut self) {
+        self.k8s_modal = Some(K8sModalState::new());
+        self.refresh_k8s_modal();
+    }
+
+    pub fn refresh_k8s_modal(&mut self) {
+        if let Some(m) = &mut self.k8s_modal {
+            m.loading = true;
+        }
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let res = list_k8s_profiles_snapshot().await;
+            let _ = tx.send(AgentUpdate::K8sProfilesLoaded(res));
+        });
+    }
+
+    pub fn k8s_action_from_modal(&mut self, action: &'static str, profile: String) {
+        if let Some(m) = &mut self.k8s_modal {
+            m.busy_profile = Some(format!("{action}:{profile}"));
+        }
+        let verb = if action == "start" {
+            "Starting"
+        } else {
+            "Stopping"
+        };
+        self.show_toast(format!("{verb} cluster {profile}…"), false);
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            match k8s_cluster_action_quick(action, &profile).await {
+                Ok(msg) => {
+                    let _ = tx.send(AgentUpdate::Toast {
+                        message: msg,
+                        is_error: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AgentUpdate::Toast {
+                        message: e,
+                        is_error: true,
+                    });
+                }
+            }
+            let res = list_k8s_profiles_snapshot().await;
+            let _ = tx.send(AgentUpdate::K8sProfilesLoaded(res));
         });
     }
 
@@ -1355,6 +1442,48 @@ impl App {
                 if let Some(m) = &mut self.containers_modal {
                     if m.peek_title.as_deref() == Some(title.as_str()) {
                         m.peek_body = Some(body);
+                    }
+                }
+            }
+            AgentUpdate::K8sStatus(status) => {
+                if self.k8s_status != status {
+                    self.k8s_status = status;
+                    return true;
+                }
+                return false;
+            }
+            AgentUpdate::K8sProfilesLoaded(res) => {
+                if let Ok(items) = &res {
+                    let derived = if items.is_empty() {
+                        None
+                    } else if items
+                        .iter()
+                        .any(|p| p.status.eq_ignore_ascii_case("Running"))
+                    {
+                        Some("running".to_string())
+                    } else {
+                        Some("stopped".to_string())
+                    };
+                    self.k8s_status = derived;
+                }
+                if let Some(m) = &mut self.k8s_modal {
+                    m.loading = false;
+                    m.busy_profile = None;
+                    m.last_refreshed = Some(Instant::now());
+                    match res {
+                        Ok(items) => {
+                            let len = items.len();
+                            m.items = items;
+                            m.error = None;
+                            m.selected = if len == 0 {
+                                0
+                            } else {
+                                m.selected.min(len - 1)
+                            };
+                        }
+                        Err(e) => {
+                            m.error = Some(e);
+                        }
                     }
                 }
             }

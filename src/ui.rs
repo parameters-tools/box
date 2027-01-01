@@ -31,6 +31,7 @@ fn has_modal(app: &App) -> bool {
         || app.show_context_modal
         || app.setup_wizard.is_some()
         || app.containers_modal.is_some()
+        || app.k8s_modal.is_some()
 }
 
 const BANNER_GRADIENT: [Color; 6] = [
@@ -118,6 +119,10 @@ pub fn render(f: &mut Frame, app: &mut App) {
         render_containers_modal(f, area, modal);
     }
 
+    if let Some(modal) = &app.k8s_modal {
+        render_k8s_modal(f, area, modal);
+    }
+
     if let Some(toast) = &app.toast {
         render_toast(f, area, toast);
     }
@@ -166,6 +171,14 @@ fn render_header(f: &mut Frame, area: Rect, app: &App) {
                     if app.docker_ok { "connected" } else { "offline" },
                     Style::default().fg(if app.docker_ok { SUCCESS } else { ERROR }),
                 ));
+                if let Some(k8s) = &app.k8s_status {
+                    let is_up = k8s.eq_ignore_ascii_case("running");
+                    spans.push(Span::styled("   K8s: ", Style::default().fg(TEXT_MUTED)));
+                    spans.push(Span::styled(
+                        if is_up { "● running" } else { "○ stopped" },
+                        Style::default().fg(if is_up { SUCCESS } else { TEXT_MUTED }),
+                    ));
+                }
                 spans.push(Span::styled("   Mode: ", Style::default().fg(TEXT_MUTED)));
                 spans.push(Span::styled(
                     app.permission_mode.label(),
@@ -544,14 +557,45 @@ fn render_feed(f: &mut Frame, area: Rect, app: &mut App) {
     }
 
     let para = Paragraph::new(Text::from(visible_lines));
-    f.render_widget(para, area);
+    let feed_area = if max_scroll > 0 && area.width > 6 && area.height > 2 {
+        Rect::new(area.x, area.y, area.width - 1, area.height)
+    } else {
+        area
+    };
+    f.render_widget(para, feed_area);
 
-    // Show "↓ PgDn" pill at bottom-right of feed when scrolled up
-    if app.scroll_from_bottom > 0 && area.width > 14 && area.height > 1 {
-        let badge = " ↓ PgDn ";
-        let bw = badge.len() as u16;
+    // Subtle 1-column scrollbar on the right edge when transcript overflows viewport
+    if max_scroll > 0 && area.width > 6 && area.height > 2 {
+        let track_h = area.height as usize;
+        let thumb_h = ((track_h * viewport_h) / total_lines.max(1)).clamp(1, track_h);
+        let max_thumb_pos = track_h.saturating_sub(thumb_h);
+        let thumb_pos = if max_scroll == 0 {
+            max_thumb_pos
+        } else {
+            (scroll_top * max_thumb_pos) / max_scroll
+        };
+        let sb_lines: Vec<Line> = (0..track_h)
+            .map(|row| {
+                let in_thumb = row >= thumb_pos && row < thumb_pos + thumb_h;
+                let (ch, col) = if in_thumb {
+                    ("┃", ACCENT_SOFT)
+                } else {
+                    ("│", BORDER_DIM)
+                };
+                Line::from(Span::styled(ch, Style::default().fg(col)))
+            })
+            .collect();
+        let sb_rect = Rect::new(area.x + area.width - 1, area.y, 1, area.height);
+        f.render_widget(Paragraph::new(Text::from(sb_lines)), sb_rect);
+    }
+
+    // Show "↓ PgDn / End" pill at bottom-right of feed when scrolled up
+    if app.scroll_from_bottom > 0 && area.width > 20 && area.height > 1 {
+        let badge = " ↓ PgDn / End ";
+        let bw = badge.width() as u16;
+        let right_margin = if max_scroll > 0 && area.width > 6 { 2 } else { 1 };
         let badge_rect = Rect::new(
-            area.x + area.width.saturating_sub(bw + 1),
+            area.x + area.width.saturating_sub(bw + right_margin),
             area.y + area.height - 1,
             bw,
             1,
@@ -662,7 +706,7 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
 
     if app.is_busy {
         let spinner = app.current_spinner();
-        let elapsed = app.elapsed_secs();
+        let elapsed_str = format_elapsed(app.elapsed_secs());
 
         let mut spans = vec![Span::styled(
             format!(" {spinner} "),
@@ -670,7 +714,7 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
         )];
         spans.extend(shimmer_spans(&app.status_label, app.spinner_tick));
         spans.push(Span::styled(
-            format!(" ({elapsed:.1}s • Esc to cancel)"),
+            format!(" ({elapsed_str} • Esc to cancel)"),
             Style::default().fg(TEXT_MUTED),
         ));
         let left_w: usize = spans.iter().map(|s| s.content.width()).sum();
@@ -732,6 +776,15 @@ fn render_status_bar(f: &mut Frame, area: Rect, app: &App) {
         } else {
             f.render_widget(Paragraph::new(left), area);
         }
+    }
+}
+
+fn format_elapsed(secs: f64) -> String {
+    if secs >= 60.0 {
+        let total = secs.floor() as u64;
+        format!("{}m{:02}s", total / 60, total % 60)
+    } else {
+        format!("{secs:.1}s")
     }
 }
 
@@ -2467,6 +2520,138 @@ fn parse_table_cells(line: &str) -> Vec<String> {
     cells
 }
 
+fn render_k8s_modal(f: &mut Frame, area: Rect, modal_state: &crate::app::K8sModalState) {
+    let modal = centered_rect(area, 86, 16);
+    f.render_widget(Clear, modal);
+
+    let raw_title = if let Some(busy) = &modal_state.busy_profile {
+        format!(" Kubernetes (/k8s)  [{busy}…] ")
+    } else if modal_state.loading {
+        " Kubernetes (/k8s)  [refreshing…] ".to_string()
+    } else {
+        format!(" Kubernetes (/k8s)  [{} profile(s)] ", modal_state.items.len())
+    };
+    let max_title_w = (modal.width as usize).saturating_sub(4).max(12);
+    let title = truncate_to_width(&raw_title, max_title_w);
+
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .style(Style::default().bg(BG_PANEL));
+
+    let inner = block.inner(modal);
+    f.render_widget(block, modal);
+    if inner.height < 3 || inner.width < 12 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let header_raw = format!(
+        "    {:<18} {:<12} {:<10} {:<10} {}",
+        "PROFILE", "STATUS", "DRIVER", "VERSION", "CPU / MEM"
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_to_width(&header_raw, chunks[0].width as usize),
+            Style::default()
+                .fg(TEXT_MUTED)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        chunks[0],
+    );
+
+    if let Some(err) = &modal_state.error {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("  Minikube error: {err}"),
+                Style::default().fg(ERROR),
+            ))),
+            chunks[1],
+        );
+    } else if modal_state.items.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                if modal_state.loading {
+                    "  Loading Minikube profiles…"
+                } else {
+                    "  No Minikube profiles found. Ask BOX to start one."
+                },
+                Style::default().fg(TEXT_MUTED),
+            ))),
+            chunks[1],
+        );
+    } else {
+        let mut list_items = Vec::with_capacity(modal_state.items.len());
+        for (idx, p) in modal_state.items.iter().enumerate() {
+            let selected = idx == modal_state.selected;
+            let cursor = if selected { " ▸ " } else { "   " };
+            let is_up = p.status.eq_ignore_ascii_case("Running");
+            let status_color = if is_up { SUCCESS } else { TEXT_MUTED };
+            let res_str = if p.cpus > 0 && p.memory_mb > 0 {
+                format!("{}c / {} MiB", p.cpus, p.memory_mb)
+            } else {
+                "-".to_string()
+            };
+            let bg = if selected { BG_HIGHLIGHT } else { BG_PANEL };
+            list_items.push(ListItem::new(Line::from(vec![
+                Span::styled(
+                    cursor,
+                    Style::default()
+                        .fg(ACCENT)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{:<18} ", truncate_to_width(&p.name, 18)),
+                    Style::default()
+                        .fg(TEXT_PRIMARY)
+                        .bg(bg)
+                        .add_modifier(if selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(
+                    format!("{:<12} ", truncate_to_width(&p.status, 12)),
+                    Style::default().fg(status_color).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:<10} ", truncate_to_width(&p.driver, 10)),
+                    Style::default().fg(ACCENT_SOFT).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:<10} ", truncate_to_width(&p.k8s_version, 10)),
+                    Style::default().fg(CYAN).bg(bg),
+                ),
+                Span::styled(res_str, Style::default().fg(TEXT_MUTED).bg(bg)),
+            ])));
+        }
+        f.render_widget(List::new(list_items), chunks[1]);
+    }
+
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            " ↑/↓ select  •  s start  •  x stop  •  r refresh  •  Esc / q close",
+            Style::default().fg(TEXT_MUTED),
+        ))),
+        chunks[2],
+    );
+}
+
 fn render_markdown_table(
     first_prefix: &'static str,
     rows: &[Vec<String>],
@@ -2479,7 +2664,58 @@ fn render_markdown_table(
     let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
     let mut col_widths = vec![1usize; col_count];
 
-    for row in rows {
+    // Detect dockerfile_benchmark comparison table to append proportional size bars & highlight winner.
+    let header_lower: Vec<String> = rows[0]
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let size_col = header_lower.iter().position(|h| h == "size");
+    let status_col = header_lower.iter().position(|h| h == "status");
+    let is_bench_table =
+        header_lower.iter().any(|h| h == "variant") && size_col.is_some() && status_col.is_some();
+
+    let row_bytes: Vec<Option<f64>> = if is_bench_table {
+        let sc = size_col.unwrap_or(1);
+        rows.iter()
+            .enumerate()
+            .map(|(i, r)| {
+                if i == 0 {
+                    None
+                } else {
+                    r.get(sc).and_then(|s| parse_human_bytes(s))
+                }
+            })
+            .collect()
+    } else {
+        vec![None; rows.len()]
+    };
+    let max_bytes = row_bytes
+        .iter()
+        .copied()
+        .flatten()
+        .fold(0.0_f64, f64::max);
+
+    const BAR_WIDTH: usize = 6;
+    let display_rows: Vec<Vec<String>> = rows
+        .iter()
+        .enumerate()
+        .map(|(r_idx, row)| {
+            row.iter()
+                .enumerate()
+                .map(|(c_idx, cell)| {
+                    if is_bench_table && r_idx > 0 && size_col == Some(c_idx) && max_bytes > 0.0 {
+                        if let Some(b) = row_bytes[r_idx] {
+                            let bar = render_size_bar(b, max_bytes, BAR_WIDTH);
+                            return format!("{cell} {bar}");
+                        }
+                    }
+                    cell.clone()
+                })
+                .collect()
+        })
+        .collect();
+
+    for row in &display_rows {
         for (c, cell) in row.iter().enumerate() {
             let parsed = parse_inline_markdown(cell);
             let vis_w: usize = parsed.iter().map(|s| s.content.width()).sum();
@@ -2512,7 +2748,12 @@ fn render_markdown_table(
         Span::styled(make_border("┌", "┬", "┐"), Style::default().fg(BORDER_DIM)),
     ]));
 
-    for (r_idx, row) in rows.iter().enumerate() {
+    for (r_idx, row) in display_rows.iter().enumerate() {
+        let is_winner_row = is_bench_table
+            && r_idx > 0
+            && status_col
+                .and_then(|sc| row.get(sc))
+                .is_some_and(|s| s.to_ascii_lowercase().contains("winner"));
         let mut spans = vec![
             Span::styled("      ", Style::default().fg(BORDER_DIM)),
             Span::styled("│", Style::default().fg(BORDER_DIM)),
@@ -2523,6 +2764,8 @@ fn render_markdown_table(
                 Style::default()
                     .fg(ACCENT_SOFT)
                     .add_modifier(Modifier::BOLD)
+            } else if is_winner_row {
+                Style::default().fg(SUCCESS).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(TEXT_PRIMARY)
             };
@@ -2567,6 +2810,29 @@ fn render_markdown_table(
         Span::styled("      ", Style::default().fg(BORDER_DIM)),
         Span::styled(make_border("└", "┴", "┘"), Style::default().fg(BORDER_DIM)),
     ]));
+}
+
+fn parse_human_bytes(raw: &str) -> Option<f64> {
+    let mut parts = raw.trim().split_whitespace();
+    let num: f64 = parts.next()?.parse().ok()?;
+    let unit = parts.next()?.to_ascii_lowercase();
+    let mult = match unit.as_str() {
+        "b" => 1.0,
+        "kib" | "kb" => 1024.0,
+        "mib" | "mb" => 1024.0 * 1024.0,
+        "gib" | "gb" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some(num * mult)
+}
+
+fn render_size_bar(bytes: f64, max_bytes: f64, width: usize) -> String {
+    if max_bytes <= 0.0 || width == 0 {
+        return String::new();
+    }
+    let ratio = (bytes / max_bytes).clamp(0.0, 1.0);
+    let filled = (ratio * width as f64).round().clamp(1.0, width as f64) as usize;
+    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
 }
 
 /// Word-wrap styled spans within `max_width` while keeping a consistent left gutter.
@@ -2986,5 +3252,37 @@ mod tests {
     fn italic_does_not_match_trailing_space_before_star() {
         let spans = parse_inline_markdown("*a * b");
         assert!(spans.iter().all(|s| !s.style.add_modifier.contains(Modifier::ITALIC)));
+    }
+
+    #[test]
+    fn formats_elapsed_seconds_and_minutes() {
+        assert_eq!(format_elapsed(4.26), "4.3s");
+        assert_eq!(format_elapsed(59.9), "59.9s");
+        assert_eq!(format_elapsed(60.0), "1m00s");
+        assert_eq!(format_elapsed(124.7), "2m04s");
+    }
+
+    #[test]
+    fn renders_benchmark_table_with_size_bars_and_winner_highlight() {
+        assert_eq!(parse_human_bytes("11.5 MiB"), Some(11.5 * 1024.0 * 1024.0));
+        assert_eq!(parse_human_bytes("2.00 GiB"), Some(2.0 * 1024.0 * 1024.0 * 1024.0));
+        assert_eq!(parse_human_bytes("-"), None);
+
+        let md = "| Variant | Size | Build | Layers | Startup | Status |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n| alpine | 11.5 MiB | 0.4s | 2 | 120ms | winner |\n| slim | 97.5 MiB | 0.8s | 9 | 300ms | ok |";
+        let mut out = Vec::new();
+        render_markdown_detail(md, 100, &mut out);
+        let winner_line = out
+            .iter()
+            .find(|l| l.spans.iter().any(|s| s.content.contains("alpine")))
+            .expect("missing winner row");
+        let winner_text: String = winner_line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(winner_text.contains('█') && winner_text.contains('░'), "got: {winner_text}");
+        assert!(
+            winner_line
+                .spans
+                .iter()
+                .any(|s| s.content.contains("winner") && s.style.fg == Some(SUCCESS)),
+            "winner row should be highlighted in SUCCESS green"
+        );
     }
 }
