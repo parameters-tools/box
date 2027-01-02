@@ -10,6 +10,7 @@ fn http_client() -> Option<&'static reqwest::Client> {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(5))
                 .build()
                 .ok()
@@ -4018,14 +4019,46 @@ fn strip_ansi_basic(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for next in chars.by_ref() {
-                if next.is_ascii_alphabetic() {
-                    break;
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                // CSI: ESC [ ... final byte 0x40..=0x7E
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
                 }
+                // OSC: ESC ] ... (BEL or ST = ESC \)
+                Some(']') => {
+                    chars.next();
+                    let mut prev_esc = false;
+                    for next in chars.by_ref() {
+                        if next == '\x07' || (prev_esc && next == '\\') {
+                            break;
+                        }
+                        prev_esc = next == '\x1b';
+                    }
+                }
+                // DCS / APC / PM / SOS: ESC P / _ / ^ / X ... ST (ESC \)
+                Some('P' | '_' | '^' | 'X') => {
+                    chars.next();
+                    let mut prev_esc = false;
+                    for next in chars.by_ref() {
+                        if prev_esc && next == '\\' {
+                            break;
+                        }
+                        prev_esc = next == '\x1b';
+                    }
+                }
+                // 2-byte escape sequence (e.g. ESC c terminal reset)
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
             }
-        } else {
+        } else if c == '\n' || c == '\t' || !c.is_control() {
             out.push(c);
         }
     }
@@ -4449,8 +4482,12 @@ pub async fn check_k8s_status_quick() -> Option<String> {
     }
 }
 
-pub async fn k8s_cluster_action_quick(action: &str, profile: &str) -> Result<String, String> {
-    let out = tool_k8s_cluster(action, Some(profile), None, None, None).await;
+pub async fn k8s_cluster_action_quick(
+    action: &str,
+    profile: &str,
+    driver: Option<&str>,
+) -> Result<String, String> {
+    let out = tool_k8s_cluster(action, Some(profile), driver, None, None).await;
     if out.ok {
         Ok(out.summary)
     } else {
@@ -5039,10 +5076,14 @@ mod tests {
 
     #[test]
     fn compresses_minikube_and_strips_ansi() {
-        let raw = "\x1b[32mOK\x1b[0m line 1\n\nline 2\n";
+        let raw = "\x1b[32mOK\x1b[0m line 1\n\x1b]52;c;ZXZpbA==\x07\x1b]0;spoof\x1b\\line 2\r\x08!\n";
         let out = compress_minikube_output(true, raw);
         assert!(!out.contains('\x1b'));
-        assert_eq!(out, "OK line 1\nline 2");
+        assert!(!out.contains("spoof"));
+        assert!(!out.contains("ZXZpbA"));
+        assert!(!out.contains('\r'));
+        assert!(!out.contains('\x08'));
+        assert_eq!(out, "OK line 1\nline 2!");
     }
 
     #[tokio::test]

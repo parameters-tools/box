@@ -610,8 +610,13 @@ fn handle_k8s_key(app: &mut App, key: KeyEvent) {
                 if item.status.eq_ignore_ascii_case("Running") {
                     app.show_toast(format!("{name} is already running"), false);
                 } else {
+                    let drv = if item.driver.is_empty() || item.driver == "?" {
+                        None
+                    } else {
+                        Some(item.driver.clone())
+                    };
                     app.k8s_modal = Some(modal);
-                    app.k8s_action_from_modal("start", name);
+                    app.k8s_action_from_modal("start", name, drv);
                     return;
                 }
             }
@@ -623,7 +628,7 @@ fn handle_k8s_key(app: &mut App, key: KeyEvent) {
                 let name = item.name.clone();
                 if item.status.eq_ignore_ascii_case("Running") {
                     app.k8s_modal = Some(modal);
-                    app.k8s_action_from_modal("stop", name);
+                    app.k8s_action_from_modal("stop", name, None);
                     return;
                 } else {
                     app.show_toast(format!("{name} is not running"), false);

@@ -87,6 +87,10 @@ pub fn config_path() -> PathBuf {
 
 pub fn load_saved_config() -> Option<SavedConfig> {
     let path = config_path();
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() > 64 * 1024 {
+        return None;
+    }
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
@@ -112,7 +116,7 @@ pub fn validate_base_url(url: &str, has_api_key: bool) -> Result<(), String> {
         if !has_api_key {
             return Ok(());
         }
-        let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if authority.contains('@') {
             return Err(
                 "Refusing to send an API key over http:// URL containing userinfo ('@')."

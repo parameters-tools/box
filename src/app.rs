@@ -1052,7 +1052,12 @@ impl App {
         });
     }
 
-    pub fn k8s_action_from_modal(&mut self, action: &'static str, profile: String) {
+    pub fn k8s_action_from_modal(
+        &mut self,
+        action: &'static str,
+        profile: String,
+        driver: Option<String>,
+    ) {
         if let Some(m) = &mut self.k8s_modal {
             m.busy_profile = Some(format!("{action}:{profile}"));
         }
@@ -1064,7 +1069,7 @@ impl App {
         self.show_toast(format!("{verb} cluster {profile}…"), false);
         let tx = self.event_tx.clone();
         tokio::spawn(async move {
-            match k8s_cluster_action_quick(action, &profile).await {
+            match k8s_cluster_action_quick(action, &profile, driver.as_deref()).await {
                 Ok(msg) => {
                     let _ = tx.send(AgentUpdate::Toast {
                         message: msg,

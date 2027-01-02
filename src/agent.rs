@@ -256,6 +256,7 @@ fn llm_http_client() -> Result<&'static reqwest::Client, String> {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(120))
                 .build()
                 .map_err(|e| e.to_string())
@@ -823,6 +824,7 @@ pub async fn run_agent_task(
                 && args
                     .get("action")
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
                     .is_some_and(|a| a.eq_ignore_ascii_case("start"))
                 && args
                     .get("driver")
